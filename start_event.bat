@@ -37,7 +37,15 @@ echo [*] Starting Loyadham Server on Port 4000...
 start "Loyadham Server" cmd.exe /c ""%ROOT%_run_server.bat""
 
 :: Wait for the server to bind port 4000
-ping 127.0.0.1 -n 4 >nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$deadline=(Get-Date).AddSeconds(30); do { try { $response=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4000/health' -TimeoutSec 2; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Seconds 1 } while ((Get-Date) -lt $deadline); exit 1"
+if %ERRORLEVEL% NEQ 0 (
+    color 0c
+    echo.
+    echo [ERROR] Event server did not become ready on port 4000.
+    echo Check the separate "Loyadham Server" window for the startup error.
+    pause
+    exit /b 1
+)
 
 :: 5. Launch Cloudflare Tunnel and display QR Code & Network info
 echo [*] Generating Local Network and Public 5G Cloudflare Tunnel...

@@ -2,6 +2,14 @@ const os = require('os');
 const { spawn } = require('child_process');
 const qrcode = require('qrcode-terminal');
 const path = require('path');
+const fs = require('fs');
+
+const cloudflareUrlFile = path.join(__dirname, 'cloudflare_url.txt');
+const cloudflaredPath = path.join(__dirname, '..', 'cloudflared.exe');
+const tunnelTarget = 'http://localhost:4000';
+const maxRetries = 12;
+const retryDelayMs = 5000;
+const quickTunnelUrlPattern = /https:\/\/(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com/;
 
 // 1. Get Local IP Address
 let localIP = 'localhost';
@@ -28,44 +36,80 @@ console.log(`   (Or use dji2, gopro1, etc for multiple cameras)`);
 console.log('\n📱 3. MOBILE PHONES (4G/5G or Wi-Fi):');
 console.log('   Generating Cloudflare Link & QR Code... Please wait.\n');
 
-// 2. Start Cloudflare Tunnel
-const cloudflaredPath = path.join(__dirname, '..', 'cloudflared.exe');
-const cloudflare = spawn(cloudflaredPath, ['tunnel', '--url', 'http://localhost:4000']);
+if (!fs.existsSync(cloudflaredPath)) {
+  console.error(`\n[ERROR] Cloudflare Tunnel binary was not found:\n${cloudflaredPath}`);
+  console.error('Run start_event.bat again so it can download cloudflared.exe.');
+  process.exitCode = 1;
+} else {
+  fs.writeFileSync(cloudflareUrlFile, '');
 
-let qrPrinted = false;
+  let retryCount = 0;
+  let tunnelReady = false;
 
-cloudflare.stderr.on('data', (data) => {
-  const output = data.toString();
-  
-  // Debug: If link hasn't appeared yet, show some progress info
-  if (!qrPrinted && output.includes('ERR')) {
-    console.log('   [Tunnel Debug]:', output.trim());
-  }
-  
-  // Look for the trycloudflare URL in the logs
-  const urlMatch = output.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-  
-  if (urlMatch && !qrPrinted) {
-    qrPrinted = true;
-    const url = urlMatch[0];
-    
-    // Save to a temp file so the main server can read it for QR Code generation
-    require('fs').writeFileSync(path.join(__dirname, 'cloudflare_url.txt'), url);
-    
-    console.log('\n===================================================');
-    console.log('✅ PUBLIC 5G LINK READY:');
-    console.log(`👉 ${url}`);
-    console.log('===================================================\n');
-    console.log('SCAN THIS ON MOBILE PHONES:\n');
-    
-    // Generate QR Code
-    qrcode.generate(url, { small: true }, function (qrcodeStr) {
-      console.log(qrcodeStr);
-      console.log('\n(Press Ctrl+C to stop when the event is over)');
+  function startTunnel() {
+    retryCount += 1;
+    console.log(`   Starting Cloudflare tunnel (attempt ${retryCount}/${maxRetries})...`);
+
+    const cloudflare = spawn(
+      cloudflaredPath,
+      ['tunnel', '--no-autoupdate', '--url', tunnelTarget],
+      { windowsHide: false }
+    );
+    let lastError = '';
+
+    const handleOutput = (data) => {
+      const output = data.toString();
+      const urlMatch = output.match(quickTunnelUrlPattern);
+
+      if (urlMatch && !tunnelReady) {
+        tunnelReady = true;
+        const url = urlMatch[0];
+        fs.writeFileSync(cloudflareUrlFile, url);
+
+        console.log('\n===================================================');
+        console.log('✅ PUBLIC 5G LINK READY:');
+        console.log(`👉 ${url}`);
+        console.log('===================================================\n');
+        console.log('SCAN THIS ON MOBILE PHONES:\n');
+        qrcode.generate(url, { small: true }, (qrcodeStr) => {
+          console.log(qrcodeStr);
+          console.log('\n(Press Ctrl+C to stop when the event is over)');
+        });
+      } else if (!tunnelReady && output.trim()) {
+        lastError = output.trim().split(/\r?\n/).pop();
+      }
+    };
+
+    cloudflare.stdout.on('data', handleOutput);
+    cloudflare.stderr.on('data', handleOutput);
+    cloudflare.once('error', (error) => {
+      lastError = error.message;
+    });
+    cloudflare.once('close', (code) => {
+      if (tunnelReady) {
+        console.error(`\n[ERROR] Cloudflare tunnel stopped unexpectedly (code ${code}).`);
+        tunnelReady = false;
+        fs.writeFileSync(cloudflareUrlFile, '');
+        if (retryCount < maxRetries) {
+          console.log(`   Restarting tunnel in ${retryDelayMs / 1000} seconds...`);
+          setTimeout(startTunnel, retryDelayMs);
+        }
+        return;
+      }
+
+      console.error(`   Tunnel attempt failed: ${lastError || `process exited with code ${code}`}`);
+      if (retryCount < maxRetries) {
+        console.log(`   Retrying in ${retryDelayMs / 1000} seconds...`);
+        setTimeout(startTunnel, retryDelayMs);
+      } else {
+        console.error('\n[ERROR] Could not generate a Cloudflare link after multiple attempts.');
+        console.error('Check internet access and DNS for api.trycloudflare.com, then restart start_event.bat.');
+        console.error('The local event server is still running at http://localhost:4000.');
+        console.error('Keeping this window open so the local event server session does not end.');
+        setInterval(() => {}, 60000);
+      }
     });
   }
-});
 
-cloudflare.on('close', (code) => {
-  console.log(`Cloudflare tunnel closed (Code: ${code})`);
-});
+  startTunnel();
+}
