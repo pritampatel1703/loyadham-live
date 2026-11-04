@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
-import { atemApi, analyticsApi } from '../api/client';
-import { productionSocket } from '../socket';
+import { atemApi, analyticsApi, devicesApi, rtmpApi } from '../api/client';
+import { productionSocket, signalingSocket } from '../socket';
+import { getIceConfig } from '../webrtc';
+import mpegts from 'mpegts.js';
 
 export default function AtemControl() {
   const [connections, setConnections] = useState([]);
@@ -13,6 +15,13 @@ export default function AtemControl() {
   const [discovering, setDiscovering] = useState(false);
   const [discovery, setDiscovery] = useState(null);
   const [tbarVal, setTbarVal] = useState(0);
+  const [devices, setDevices] = useState([]);
+  const [mediaFiles, setMediaFiles] = useState([]);
+  const [rtmpStreams, setRtmpStreams] = useState([]);
+  const videoRefs = useRef({});
+  const remoteStreams = useRef({});
+  const peerConns = useRef({});
+  const rtmpPlayers = useRef({});
 
   const loadConns = () => atemApi.connections()
     .then(d => {
@@ -28,8 +37,12 @@ export default function AtemControl() {
   useEffect(() => {
     loadConns();
     loadLogs();
+    devicesApi.list().then(d => setDevices(d.devices || [])).catch(() => {});
+    fetch('/api/media?sort=name').then(r => r.json()).then(d => setMediaFiles(d.files || [])).catch(() => {});
+    rtmpApi.streams().then(d => setRtmpStreams(d.streams || [])).catch(() => {});
 
     productionSocket.connect();
+    signalingSocket.connect();
 
     const onAtemState = (st) => {
       setStatus(st);
@@ -45,11 +58,49 @@ export default function AtemControl() {
     productionSocket.on('atem:state', onAtemState);
     productionSocket.on('atem:tally', onAtemTally);
 
+    const handleOffer = async ({ fromId, sdp, streamId }) => {
+      if (!streamId || !devices.some(d => String(d.id) === String(streamId))) return;
+      const pc = new RTCPeerConnection(await getIceConfig());
+      peerConns.current[streamId]?.close?.();
+      peerConns.current[streamId] = pc;
+      pc.ontrack = (event) => {
+        const stream = event.streams[0] || remoteStreams.current[streamId] || new MediaStream();
+        remoteStreams.current[streamId] = stream;
+        const video = videoRefs.current[streamId];
+        if (video && video.srcObject !== stream) {
+          video.srcObject = stream;
+          video.play().catch(() => {});
+        }
+      };
+      pc.onicecandidate = (event) => {
+        if (event.candidate) signalingSocket.emit('ice-candidate', { targetId: fromId, candidate: event.candidate, streamId });
+      };
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      signalingSocket.emit('answer', { targetId: fromId, sdp: pc.localDescription, streamId });
+    };
+
+    const handleIce = ({ candidate, streamId }) => {
+      const pc = peerConns.current[streamId];
+      if (pc?.remoteDescription && candidate) pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    };
+    const joinCameras = () => devices.filter(d => d.is_online).forEach(d => signalingSocket.emit('join-room', { roomId: `camera-${d.id}` }));
+    signalingSocket.on('offer', handleOffer);
+    signalingSocket.on('ice-candidate', handleIce);
+    signalingSocket.on('connect', joinCameras);
+    if (signalingSocket.connected) joinCameras();
+
     return () => {
       productionSocket.off('atem:state', onAtemState);
       productionSocket.off('atem:tally', onAtemTally);
+      signalingSocket.off('offer', handleOffer);
+      signalingSocket.off('ice-candidate', handleIce);
+      signalingSocket.off('connect', joinCameras);
+      Object.values(peerConns.current).forEach(pc => pc?.close?.());
+      Object.values(rtmpPlayers.current).forEach(player => player.destroy?.());
     };
-  }, []);
+  }, [devices]);
 
   useEffect(() => {
     if (!active) return;
@@ -96,6 +147,18 @@ export default function AtemControl() {
       loadLogs();
     } catch (e) {
       alert('❌ ' + e.message);
+    }
+  };
+
+  const playMedia = async (file) => {
+    try {
+      await fetch('/api/media/playout/pgm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileId: file.id, transition: 'cut', transitionDuration: 0 }),
+      });
+    } catch (e) {
+      alert('Media playout failed: ' + e.message);
     }
   };
 
@@ -334,6 +397,97 @@ export default function AtemControl() {
 
       {/* Right Column: Broadcast Switcher Panel (Program / Preview / Transitions) */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* Live source feeds stay inside the ATEM section */}
+        <div className="card">
+          <div className="card-header">
+            <span className="card-title">🎥 LIVE ATEM SOURCES</span>
+            <span style={{ fontSize: '.72rem', color: 'var(--text-muted)' }}>
+              {devices.filter(d => d.is_online).length} CAM · {rtmpStreams.length} RTMP · {mediaFiles.length} MEDIA
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 10 }}>
+            {devices.map((device, index) => {
+              const isPgm = status?.programInput === index + 1;
+              const isPvw = status?.previewInput === index + 1;
+              return (
+                <div key={device.id} style={{ border: `2px solid ${isPgm ? 'var(--red)' : isPvw ? 'var(--green)' : 'var(--border)'}`, borderRadius: 'var(--radius)', overflow: 'hidden', background: 'var(--bg-secondary)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 8px', fontSize: '.75rem', fontWeight: 700 }}>
+                    <span>CAM {index + 1} · {device.name}</span>
+                    <span style={{ color: device.is_online ? 'var(--green)' : 'var(--text-muted)' }}>{device.is_online ? 'LIVE' : 'OFF'}</span>
+                  </div>
+                  <div style={{ height: 110, background: '#000' }}>
+                    {device.is_online ? (
+                      <video
+                        ref={el => {
+                          videoRefs.current[device.id] = el;
+                          if (el && remoteStreams.current[device.id]) {
+                            el.srcObject = remoteStreams.current[device.id];
+                            el.play().catch(() => {});
+                          }
+                        }}
+                        autoPlay playsInline muted
+                        style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                      />
+                    ) : <div style={{ height: '100%', display: 'grid', placeItems: 'center', color: '#64748b' }}>NO SIGNAL</div>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, padding: 6 }}>
+                    <button className="btn btn-xs" onClick={() => doAction('setPreview', { input: index + 1 })}>PVW</button>
+                    <button className="btn btn-xs btn-danger" onClick={() => doAction('setProgram', { input: index + 1 })}>PGM</button>
+                    <button className="btn btn-xs" onClick={() => { doAction('setPreview', { input: index + 1 }); setTimeout(() => doAction('cut'), 100); }}>CUT</button>
+                  </div>
+                </div>
+              );
+            })}
+            {rtmpStreams.map((stream, index) => (
+              <div key={`rtmp-${stream.streamKey}`} style={{ border: '2px solid #00c3ff', borderRadius: 'var(--radius)', overflow: 'hidden', background: 'var(--bg-secondary)' }}>
+                <div style={{ padding: '6px 8px', fontSize: '.75rem', fontWeight: 700, color: '#00c3ff' }}>RTMP {index + 1} · {stream.streamKey}</div>
+                <div style={{ height: 110, background: '#000' }}>
+                  <video
+                    ref={el => {
+                      const key = stream.streamKey;
+                      if (el && !rtmpPlayers.current[key] && mpegts.isSupported()) {
+                        const player = mpegts.createPlayer({ type: 'flv', isLive: true, url: `/rtmp-flv/live/${key}.flv` }, { enableWorker: true, lazyLoad: false });
+                        player.attachMediaElement(el);
+                        player.load();
+                        player.play().catch(() => {});
+                        rtmpPlayers.current[key] = player;
+                      }
+                    }}
+                    autoPlay playsInline muted
+                    style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                  />
+                </div>
+                <div style={{ padding: 6 }}>
+                  <button className="btn btn-xs" onClick={() => doAction('setPreview', { input: 1 })}>PVW</button>
+                </div>
+              </div>
+            ))}
+            {[{ id: 3010, name: 'MP1' }, { id: 3020, name: 'MP2' }].map(mp => (
+              <div key={mp.id} style={{ border: '2px solid #8b5cf6', borderRadius: 'var(--radius)', overflow: 'hidden', background: 'var(--bg-secondary)' }}>
+                <div style={{ padding: '6px 8px', fontSize: '.75rem', fontWeight: 700, color: '#c4b5fd' }}>{mp.name} · MEDIA PLAYER</div>
+                <div style={{ height: 110, background: '#170b2b', display: 'grid', placeItems: 'center', color: '#a78bfa', fontSize: '.75rem' }}>
+                  {mediaFiles.length ? `${mediaFiles.length} files available` : 'EMPTY'}
+                </div>
+                <div style={{ padding: 6, display: 'flex', gap: 4 }}>
+                  <button className="btn btn-xs" onClick={() => doAction('setPreview', { input: mp.id })}>PVW</button>
+                  <button className="btn btn-xs" onClick={() => doAction('setProgram', { input: mp.id })}>PGM</button>
+                </div>
+              </div>
+            ))}
+            {mediaFiles.slice(0, 6).map(file => (
+              <div key={file.id} style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius)', overflow: 'hidden', background: 'var(--bg-secondary)' }}>
+                <div style={{ height: 110, background: '#000' }}>
+                  {file.url && file.type === 'image' ? <img src={file.url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : file.url ? <video src={file.url} muted preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : null}
+                </div>
+                <div style={{ padding: '5px 7px', fontSize: '.7rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={file.name}>{file.name}</div>
+                <div style={{ display: 'flex', gap: 4, padding: 6 }}>
+                  <button className="btn btn-xs" onClick={() => playMedia(file)}>PLAY PGM</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
         <div className="atem-panel">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16, borderBottom: '1px solid var(--border)', paddingBottom: 10 }}>
             <div>
