@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const { helpers } = require('../db/database');
 const { authenticate, requireRole } = require('../middleware/auth');
 const AtemService = require('../services/atem-service');
+const { discoverAtems } = require('../services/atem-discovery');
 const router = express.Router();
 const atemInstances = new Map();
 
@@ -27,6 +28,19 @@ router.get('/connections', authenticate, async (req, res) => {
     res.json({ connections });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/discover', authenticate, requireRole('operator'), async (_req, res) => {
+  try {
+    const result = await discoverAtems();
+    res.json({
+      success: true,
+      ...result,
+      guidance: 'ATEM control uses network UDP 9910. USB devices can be detected for capture, but USB control is not supported by Blackmagic ATEM hardware.',
+    });
+  } catch (err) {
+    res.status(500).json({ error: `ATEM discovery failed: ${err.message}` });
   }
 });
 

@@ -10,6 +10,8 @@ export default function AtemControl() {
   const [showAdd, setShowAdd] = useState(false);
   const [form, setForm] = useState({ name: 'ATEM Mini Pro', ip: '192.168.1.50' });
   const [testing, setTesting] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discovery, setDiscovery] = useState(null);
   const [tbarVal, setTbarVal] = useState(0);
 
   const loadConns = () => atemApi.connections()
@@ -104,6 +106,23 @@ export default function AtemControl() {
     loadConns();
   };
 
+  const discover = async () => {
+    setDiscovering(true);
+    try {
+      const result = await atemApi.discover();
+      setDiscovery(result);
+      if (result.network?.length > 0) {
+        const first = result.network[0];
+        setForm({ name: first.model, ip: first.ip });
+        setShowAdd(true);
+      }
+    } catch (e) {
+      alert('❌ ATEM discovery failed: ' + e.message);
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
   const deleteConn = async (id, e) => {
     e.stopPropagation();
     if (confirm('Delete this ATEM connection?')) {
@@ -143,7 +162,12 @@ export default function AtemControl() {
         <div className="card">
           <div className="card-header">
             <span className="card-title">🎛️ Blackmagic ATEM Switchers</span>
-            <button className="btn btn-sm" onClick={() => setShowAdd(true)}>➕ Add</button>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button className="btn btn-sm" onClick={discover} disabled={discovering}>
+                {discovering ? '🔎 Scanning…' : '🔎 Discover'}
+              </button>
+              <button className="btn btn-sm" onClick={() => setShowAdd(true)}>➕ Add</button>
+            </div>
           </div>
 
           {connections.length === 0 ? (
@@ -172,7 +196,7 @@ export default function AtemControl() {
                       {c.model && <span className="badge badge-info" style={{ fontSize: '.65rem' }}>{c.model}</span>}
                     </div>
                     <div style={{ fontSize: '.75rem', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>
-                      UDP {c.ip}:9910
+                      Network UDP {c.ip}:9910
                     </div>
                   </div>
                   <button
@@ -184,6 +208,19 @@ export default function AtemControl() {
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+
+          {discovery && (
+            <div style={{ marginTop: 12, padding: 10, border: '1px solid var(--border)', borderRadius: 'var(--radius)', fontSize: '.78rem' }}>
+              <strong>Discovery results</strong>
+              <div>{discovery.network?.length || 0} controllable ATEM(s) found over network.</div>
+              <div>{discovery.usb?.length || 0} Blackmagic USB device(s) found for capture.</div>
+              {discovery.usb?.length > 0 && (
+                <div style={{ color: 'var(--text-muted)', marginTop: 4 }}>
+                  USB does not provide ATEM control; connect the switcher to the same network for controls.
+                </div>
+              )}
             </div>
           )}
 

@@ -67,6 +67,7 @@ export const vmixApi = {
 
 export const atemApi = {
   connections: () => api('/api/atem/connections'),
+  discover: () => api('/api/atem/discover', { method: 'POST' }),
   createConn: (d) => api('/api/atem/connections', { method: 'POST', body: JSON.stringify(d) }),
   updateConn: (id, d) => api(`/api/atem/connections/${id}`, { method: 'PUT', body: JSON.stringify(d) }),
   deleteConn: (id) => api(`/api/atem/connections/${id}`, { method: 'DELETE' }),
