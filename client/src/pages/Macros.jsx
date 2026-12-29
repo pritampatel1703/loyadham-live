@@ -1,42 +1,59 @@
 import { useState } from 'react';
+import {
+  Zap, Plus, Play, Pencil, Trash2, X, Save, Loader2, MousePointerClick,
+  CalendarClock, Keyboard, Radio, Globe, Video, Scissors, RefreshCw, Square,
+  Layers, EyeOff, Eraser, Volume2, VolumeX, Volume1, Timer, CircleDot,
+  RadioTower, PictureInPicture2, PictureInPicture, Workflow, ListTree,
+} from 'lucide-react';
+import { PageHeader, StatusBadge, EmptyState } from '../components/ui/kit';
+import Modal from '../components/ui/Modal';
+import { useToast } from '../components/ui/Toast';
 
 /* ═══════════════════════════════════════════════════════════
    MACRO ENGINE — Visual Automation Builder
    ═══════════════════════════════════════════════════════════ */
 
 const ACTION_CATALOG = [
-  { id: 'switch-cam', label: 'Switch Camera', icon: '📹', category: 'switcher', params: [{ key: 'input', label: 'Camera Input', type: 'number', default: 1 }] },
-  { id: 'cut', label: 'Cut Transition', icon: '✂️', category: 'switcher', params: [] },
-  { id: 'auto', label: 'Auto Transition', icon: '🔄', category: 'switcher', params: [] },
-  { id: 'ftb', label: 'Fade to Black', icon: '⬛', category: 'switcher', params: [] },
-  { id: 'show-graphic', label: 'Show Graphic', icon: '🎨', category: 'graphics', params: [{ key: 'templateId', label: 'Template ID', type: 'text', default: '' }] },
-  { id: 'hide-graphic', label: 'Hide Graphic', icon: '🚫', category: 'graphics', params: [{ key: 'templateId', label: 'Template ID', type: 'text', default: '' }] },
-  { id: 'hide-all-graphics', label: 'Hide All Graphics', icon: '🧹', category: 'graphics', params: [] },
-  { id: 'set-audio-level', label: 'Set Audio Level', icon: '🔊', category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }, { key: 'level', label: 'Level (0-100)', type: 'number', default: 75 }] },
-  { id: 'mute-audio', label: 'Mute Channel', icon: '🔇', category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }] },
-  { id: 'unmute-audio', label: 'Unmute Channel', icon: '🔈', category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }] },
-  { id: 'wait', label: 'Wait / Delay', icon: '⏱️', category: 'flow', params: [{ key: 'duration', label: 'Duration (ms)', type: 'number', default: 2000 }] },
-  { id: 'start-recording', label: 'Start Recording', icon: '⏺️', category: 'system', params: [] },
-  { id: 'stop-recording', label: 'Stop Recording', icon: '⏹️', category: 'system', params: [] },
-  { id: 'start-streaming', label: 'Start Streaming', icon: '📡', category: 'system', params: [] },
-  { id: 'stop-streaming', label: 'Stop Streaming', icon: '🛑', category: 'system', params: [] },
-  { id: 'pip-enable', label: 'Enable PiP', icon: '🖼️', category: 'switcher', params: [{ key: 'source', label: 'PiP Source', type: 'number', default: 2 }] },
-  { id: 'pip-disable', label: 'Disable PiP', icon: '❌', category: 'switcher', params: [] },
+  { id: 'switch-cam', label: 'Switch Camera', icon: Video, category: 'switcher', params: [{ key: 'input', label: 'Camera Input', type: 'number', default: 1 }] },
+  { id: 'cut', label: 'Cut Transition', icon: Scissors, category: 'switcher', params: [] },
+  { id: 'auto', label: 'Auto Transition', icon: RefreshCw, category: 'switcher', params: [] },
+  { id: 'ftb', label: 'Fade to Black', icon: Square, category: 'switcher', params: [] },
+  { id: 'show-graphic', label: 'Show Graphic', icon: Layers, category: 'graphics', params: [{ key: 'templateId', label: 'Template ID', type: 'text', default: '' }] },
+  { id: 'hide-graphic', label: 'Hide Graphic', icon: EyeOff, category: 'graphics', params: [{ key: 'templateId', label: 'Template ID', type: 'text', default: '' }] },
+  { id: 'hide-all-graphics', label: 'Hide All Graphics', icon: Eraser, category: 'graphics', params: [] },
+  { id: 'set-audio-level', label: 'Set Audio Level', icon: Volume2, category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }, { key: 'level', label: 'Level (0-100)', type: 'number', default: 75 }] },
+  { id: 'mute-audio', label: 'Mute Channel', icon: VolumeX, category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }] },
+  { id: 'unmute-audio', label: 'Unmute Channel', icon: Volume1, category: 'audio', params: [{ key: 'channel', label: 'Channel', type: 'number', default: 1 }] },
+  { id: 'wait', label: 'Wait / Delay', icon: Timer, category: 'flow', params: [{ key: 'duration', label: 'Duration (ms)', type: 'number', default: 2000 }] },
+  { id: 'start-recording', label: 'Start Recording', icon: CircleDot, category: 'system', params: [] },
+  { id: 'stop-recording', label: 'Stop Recording', icon: Square, category: 'system', params: [] },
+  { id: 'start-streaming', label: 'Start Streaming', icon: RadioTower, category: 'system', params: [] },
+  { id: 'stop-streaming', label: 'Stop Streaming', icon: Square, category: 'system', params: [] },
+  { id: 'pip-enable', label: 'Enable PiP', icon: PictureInPicture2, category: 'switcher', params: [{ key: 'source', label: 'PiP Source', type: 'number', default: 2 }] },
+  { id: 'pip-disable', label: 'Disable PiP', icon: PictureInPicture, category: 'switcher', params: [] },
 ];
 
 const TRIGGER_TYPES = [
-  { id: 'manual', label: '🖱️ Manual (Button)', desc: 'Trigger by clicking the Run button' },
-  { id: 'scheduled', label: '📅 Scheduled', desc: 'Run at a specific time' },
-  { id: 'keyboard', label: '⌨️ Keyboard Shortcut', desc: 'Trigger with a key combo' },
-  { id: 'tally', label: '🔴 Tally Change', desc: 'Run when a source goes on-air' },
-  { id: 'webhook', label: '🌐 Webhook / API', desc: 'Trigger via HTTP POST' },
+  { id: 'manual', label: 'Manual (Button)', icon: MousePointerClick, desc: 'Trigger by clicking the Run button' },
+  { id: 'scheduled', label: 'Scheduled', icon: CalendarClock, desc: 'Run at a specific time' },
+  { id: 'keyboard', label: 'Keyboard Shortcut', icon: Keyboard, desc: 'Trigger with a key combo' },
+  { id: 'tally', label: 'Tally Change', icon: Radio, desc: 'Run when a source goes on-air' },
+  { id: 'webhook', label: 'Webhook / API', icon: Globe, desc: 'Trigger via HTTP POST' },
 ];
 
 const CAT_COLORS = {
-  switcher: '#3b82f6', graphics: '#8b5cf6', audio: '#f59e0b', flow: '#64748b', system: '#10b981',
+  switcher: '#6cb8ff',
+  graphics: '#ffca7d',
+  audio: '#d3ff4f',
+  flow: '#9aa0aa',
+  system: '#86e7a7',
 };
 
+const TRIGGER_ICON = Object.fromEntries(TRIGGER_TYPES.map(t => [t.id, t.icon]));
+const CAT_ICON = { switcher: Video, graphics: Layers, audio: Volume2, flow: Timer, system: RadioTower };
+
 export default function Macros() {
+  const toast = useToast();
   const [macros, setMacros] = useState([
     {
       id: 'macro-1', name: 'Show Opening', description: 'Display title card, wait, then switch to cam 1',
@@ -66,7 +83,7 @@ export default function Macros() {
     },
   ]);
 
-  const [selectedMacro, setSelectedMacro] = useState(null);
+  const [selectedMacro, setSelectedMacro] = useState('macro-1');
   const [editMode, setEditMode] = useState(false);
   const [editData, setEditData] = useState(null);
   const [runningStep, setRunningStep] = useState(null);
@@ -110,8 +127,10 @@ export default function Macros() {
     if (!editData?.name) return;
     if (editData.id) {
       setMacros(prev => prev.map(m => m.id === editData.id ? editData : m));
+      toast.success(`Updated “${editData.name}”.`, { title: 'Macro saved' });
     } else {
       setMacros(prev => [...prev, { ...editData, id: `macro-${Date.now()}`, isRunning: false }]);
+      toast.success(`Created “${editData.name}”.`, { title: 'Macro saved' });
     }
     setEditMode(false);
     setEditData(null);
@@ -122,85 +141,158 @@ export default function Macros() {
     if (selectedMacro === id) setSelectedMacro(null);
   };
 
-  return (
-    <div className="macros-page">
-      <div className="macro-header">
-        <div>
-          <h2 style={{ margin: 0, fontSize: '1.3rem' }}>⚡ Macros & Automation</h2>
-          <p style={{ margin: 0, fontSize: '.78rem', color: 'var(--text-muted)' }}>Automate complex production sequences with visual workflows</p>
-        </div>
-        <button className="btn btn-sm btn-primary" onClick={() => {
-          setEditMode(true);
-          setEditData({ name: '', description: '', trigger: { type: 'manual' }, steps: [] });
-        }}>+ New Macro</button>
-      </div>
+  const openNew = () => {
+    setEditMode(true);
+    setEditData({ name: '', description: '', trigger: { type: 'manual' }, steps: [] });
+    setActionFilter('all');
+  };
 
-      <div className="macro-layout">
-        {/* Macro List */}
-        <div className="macro-list-panel">
-          <div className="macro-list-header">
-            <span style={{ fontWeight: 700 }}>📋 Macro Library</span>
-            <span className="badge badge-info" style={{ fontSize: '.6rem' }}>{macros.length}</span>
-          </div>
-          {macros.map(m => (
-            <div key={m.id} className={`macro-item ${selectedMacro === m.id ? 'selected' : ''} ${m.isRunning ? 'running' : ''}`}
-              onClick={() => setSelectedMacro(m.id)}>
-              <div className="macro-item-top">
-                <span className="macro-item-name">{m.name}</span>
-                {m.isRunning && <span className="badge badge-danger" style={{ fontSize: '.5rem', animation: 'pulse 1s infinite' }}>RUNNING</span>}
-              </div>
-              <div className="macro-item-desc">{m.description || 'No description'}</div>
-              <div className="macro-item-meta">
-                <span>{TRIGGER_TYPES.find(t => t.id === m.trigger.type)?.label || 'Manual'}</span>
-                <span>{m.steps.length} steps</span>
-              </div>
-              <div className="macro-item-actions" style={{ marginTop: 6, display: 'flex', gap: 4 }}>
-                <button className="btn btn-xs btn-primary" onClick={(e) => { e.stopPropagation(); runMacro(m); }}
-                  disabled={m.isRunning}>▶ Run</button>
-                <button className="btn btn-xs btn-outline" onClick={(e) => { e.stopPropagation(); setEditMode(true); setEditData({...m}); }}>✏️</button>
-                <button className="btn btn-xs btn-outline" style={{ color: '#ef4444' }}
-                  onClick={(e) => { e.stopPropagation(); deleteMacro(m.id); }}>🗑️</button>
+  const editing = editMode && !!editData;
+
+  return (
+    <div className="mcx-page">
+      <PageHeader
+        icon={Zap}
+        title="Macros"
+        accent="& automation"
+        description="Chain switcher, graphics, audio and system actions into one-tap production sequences with a visual timeline."
+        meta={
+          <>
+            <StatusBadge tone="accent" dot={false}>{macros.length} macros</StatusBadge>
+            <StatusBadge tone={macros.some(m => m.isRunning) ? 'live' : 'neutral'}>
+              {macros.some(m => m.isRunning) ? 'Sequence running' : 'Engine idle'}
+            </StatusBadge>
+          </>
+        }
+        actions={
+          <button type="button" className="pp-cta pp-cta-sm" onClick={openNew}><Plus size={15} /> New macro</button>
+        }
+      />
+
+      <div className="mcx-layout">
+        {/* Macro Library */}
+        <section className="mcx-list pp-panel">
+          <div className="mcx-list-head">
+            <div className="mcx-list-title">
+              <span className="mcx-list-icon"><ListTree size={15} /></span>
+              <div>
+                <span className="pp-eyebrow">Library</span>
+                <h2>Macro sequences</h2>
               </div>
             </div>
-          ))}
-        </div>
+            <span className="mcx-count mono">{macros.length}</span>
+          </div>
+
+          {macros.length === 0 ? (
+            <EmptyState
+              compact
+              icon={Workflow}
+              title="No macros yet"
+              description="Build a sequence once and trigger it whenever the show calls for it."
+              action={<button type="button" className="pp-cta pp-cta-sm" onClick={openNew}><Plus size={14} /> New macro</button>}
+            />
+          ) : (
+            <div className="mcx-items">
+              {macros.map(m => {
+                const TriggerIcon = TRIGGER_ICON[m.trigger?.type] || MousePointerClick;
+                return (
+                  <div
+                    key={m.id}
+                    className={`mcx-item ${selectedMacro === m.id ? 'is-selected' : ''} ${m.isRunning ? 'is-running' : ''}`}
+                    onClick={() => setSelectedMacro(m.id)}
+                  >
+                    <div className="mcx-item-top">
+                      <span className="mcx-item-name">{m.name}</span>
+                      {m.isRunning && <StatusBadge tone="live" pulse>Running</StatusBadge>}
+                    </div>
+                    <p className="mcx-item-desc">{m.description || 'No description'}</p>
+                    <div className="mcx-item-meta">
+                      <span><TriggerIcon size={11} /> {TRIGGER_TYPES.find(t => t.id === m.trigger.type)?.label || 'Manual'}</span>
+                      <span className="mcx-meta-sep" />
+                      <span>{m.steps.length} steps</span>
+                    </div>
+                    <div className="mcx-item-actions">
+                      <button
+                        type="button"
+                        className="mcx-run-btn"
+                        onClick={(e) => { e.stopPropagation(); runMacro(m); }}
+                        disabled={m.isRunning}
+                      >
+                        {m.isRunning ? <Loader2 size={12} className="spin" /> : <Play size={12} fill="currentColor" />}
+                        {m.isRunning ? 'Running' : 'Run'}
+                      </button>
+                      <button
+                        type="button"
+                        className="pp-icon-btn mcx-item-icon"
+                        title="Edit macro"
+                        aria-label={`Edit ${m.name}`}
+                        onClick={(e) => { e.stopPropagation(); setEditMode(true); setEditData({ ...m }); setActionFilter('all'); }}
+                      ><Pencil size={14} /></button>
+                      <button
+                        type="button"
+                        className="pp-icon-btn mcx-item-icon is-danger"
+                        title="Delete macro"
+                        aria-label={`Delete ${m.name}`}
+                        onClick={(e) => { e.stopPropagation(); deleteMacro(m.id); }}
+                      ><Trash2 size={14} /></button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
 
         {/* Macro Detail / Timeline */}
-        <div className="macro-detail-panel">
+        <section className="mcx-detail pp-panel">
           {sel ? (
             <>
-              <div className="macro-detail-header">
-                <div>
-                  <h3 style={{ margin: 0 }}>{sel.name}</h3>
-                  <p style={{ margin: 0, fontSize: '.75rem', color: 'var(--text-muted)' }}>{sel.description}</p>
+              <div className="mcx-detail-head">
+                <div className="mcx-detail-title">
+                  <span className="mcx-detail-icon"><Workflow size={17} /></span>
+                  <div>
+                    <span className="pp-eyebrow">Sequence timeline · {sel.steps.length} steps</span>
+                    <h2>{sel.name}</h2>
+                    {sel.description && <p>{sel.description}</p>}
+                  </div>
                 </div>
-                <button className={`btn btn-sm ${sel.isRunning ? 'btn-danger' : 'btn-primary'}`}
-                  onClick={() => runMacro(sel)} disabled={sel.isRunning}>
-                  {sel.isRunning ? '⏳ Running...' : '▶ Run Macro'}
+                <button
+                  type="button"
+                  className={`pp-cta pp-cta-sm ${sel.isRunning ? 'is-running' : ''}`}
+                  onClick={() => runMacro(sel)}
+                  disabled={sel.isRunning}
+                >
+                  {sel.isRunning ? <Loader2 size={14} className="spin" /> : <Play size={14} fill="currentColor" />}
+                  {sel.isRunning ? 'Running…' : 'Run macro'}
                 </button>
               </div>
 
-              {/* Timeline */}
-              <div className="macro-timeline">
+              <div className="mcx-timeline">
                 {sel.steps.map((step, i) => {
                   const action = ACTION_CATALOG.find(a => a.id === step.actionId);
                   const isActive = runningStep === `${sel.id}-${step.id}`;
                   const catColor = CAT_COLORS[action?.category] || '#64748b';
+                  const ActionIcon = action?.icon || Zap;
                   return (
-                    <div key={step.id} className={`macro-step ${isActive ? 'active' : ''}`}>
-                      <div className="macro-step-num" style={{ background: catColor }}>{i + 1}</div>
-                      <div className="macro-step-connector"></div>
-                      <div className="macro-step-card" style={{ borderLeftColor: catColor }}>
-                        <div className="macro-step-icon">{action?.icon || '❓'}</div>
-                        <div className="macro-step-info">
-                          <div className="macro-step-name">{action?.label || step.actionId}</div>
-                          <div className="macro-step-params">
-                            {Object.entries(step.params).map(([k, v]) => (
-                              <span key={k} className="macro-param-chip">{k}: {v}</span>
+                    <div key={step.id} className={`mcx-step ${isActive ? 'is-active' : ''}`} style={{ '--cat': catColor }}>
+                      <div className="mcx-step-rail">
+                        <span className="mcx-step-num">{i + 1}</span>
+                        {i < sel.steps.length - 1 && <span className="mcx-step-line" />}
+                      </div>
+                      <div className="mcx-step-card">
+                        <span className="mcx-step-icon"><ActionIcon size={15} /></span>
+                        <div className="mcx-step-info">
+                          <strong>{action?.label || step.actionId}</strong>
+                          <div className="mcx-step-params">
+                            {Object.keys(step.params || {}).length === 0 ? (
+                              <span className="mcx-param-empty">No parameters</span>
+                            ) : Object.entries(step.params).map(([k, v]) => (
+                              <span key={k} className="mcx-param-chip"><b>{k}</b>{String(v)}</span>
                             ))}
                           </div>
                         </div>
-                        {isActive && <div className="macro-step-running">⏳</div>}
+                        <span className="mcx-step-cat">{action?.category || 'action'}</span>
+                        {isActive && <span className="mcx-step-running"><Loader2 size={14} className="spin" /></span>}
                       </div>
                     </div>
                   );
@@ -208,93 +300,142 @@ export default function Macros() {
               </div>
             </>
           ) : (
-            <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-muted)' }}>
-              <div style={{ fontSize: '3rem', marginBottom: 12 }}>⚡</div>
-              <p>Select a macro to view its timeline</p>
+            <div className="mcx-empty-wrap">
+              <EmptyState
+                icon={Zap}
+                title="Select a macro"
+                description="Pick a sequence from the library to inspect its step timeline, or create a new macro to automate your next show moment."
+                action={<button type="button" className="pp-cta-ghost" onClick={openNew}><Plus size={14} /> New macro</button>}
+              />
             </div>
           )}
-        </div>
+        </section>
       </div>
 
       {/* Edit Modal */}
-      {editMode && editData && (
-        <div className="modal-overlay" onClick={() => setEditMode(false)}>
-          <div className="modal" style={{ maxWidth: 800 }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>{editData.id ? 'Edit Macro' : 'New Macro'}</h3>
-              <button className="btn btn-icon btn-ghost" onClick={() => setEditMode(false)}>✕</button>
+      <Modal
+        open={editing}
+        onClose={() => setEditMode(false)}
+        eyebrow={editData?.id ? 'Macro editor' : 'New automation'}
+        title={editData?.id ? 'Edit macro' : 'New macro'}
+        size="lg"
+        footer={
+          <>
+            <button type="button" className="pp-cta-ghost" onClick={() => setEditMode(false)}>Cancel</button>
+            <button type="button" className="pp-cta pp-cta-sm" onClick={saveMacro} disabled={!editData?.name?.trim()}><Save size={14} /> Save macro</button>
+          </>
+        }
+      >
+        {editData && (
+          <div className="mcx-editor">
+            <div className="pp-form-grid">
+              <div className="pp-field">
+                <label htmlFor="mcx-name">Macro name</label>
+                <input id="mcx-name" className="pp-input" value={editData.name} onChange={e => setEditData({ ...editData, name: e.target.value })} placeholder="e.g. Sunday Opening" />
+              </div>
+              <div className="pp-field">
+                <label htmlFor="mcx-trigger">Trigger</label>
+                <select
+                  id="mcx-trigger"
+                  className="pp-select"
+                  value={editData.trigger?.type || 'manual'}
+                  onChange={e => setEditData({ ...editData, trigger: { type: e.target.value } })}
+                >
+                  {TRIGGER_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                </select>
+              </div>
+              <div className="pp-field mcx-span-2">
+                <label htmlFor="mcx-desc">Description</label>
+                <input id="mcx-desc" className="pp-input" value={editData.description || ''} onChange={e => setEditData({ ...editData, description: e.target.value })} placeholder="What does this sequence do?" />
+              </div>
             </div>
-            <div className="modal-body" style={{ display: 'grid', gap: 12 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div className="form-group">
-                  <label className="form-label">Macro Name</label>
-                  <input className="form-input" value={editData.name} onChange={e => setEditData({...editData, name: e.target.value})} />
-                </div>
-                <div className="form-group">
-                  <label className="form-label">Trigger</label>
-                  <select className="form-input" value={editData.trigger?.type || 'manual'}
-                    onChange={e => setEditData({...editData, trigger: { type: e.target.value }})}>
-                    {TRIGGER_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
-                  </select>
-                </div>
-              </div>
-              <div className="form-group">
-                <label className="form-label">Description</label>
-                <input className="form-input" value={editData.description || ''} onChange={e => setEditData({...editData, description: e.target.value})} />
-              </div>
 
-              {/* Steps builder */}
-              <div className="form-group">
-                <label className="form-label">Steps ({editData.steps?.length || 0})</label>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
-                  {(editData.steps || []).map((step, i) => {
-                    const action = ACTION_CATALOG.find(a => a.id === step.actionId);
-                    return (
-                      <div key={step.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', background: 'var(--bg-secondary)', borderRadius: 'var(--radius)', fontSize: '.8rem' }}>
-                        <span style={{ fontWeight: 700, color: 'var(--text-muted)', width: 20 }}>{i+1}</span>
-                        <span>{action?.icon} {action?.label}</span>
-                        {Object.entries(step.params).map(([k,v]) => (
-                          <input key={k} className="form-input" style={{ width: 80, fontSize: '.7rem' }}
-                            value={v} onChange={e => {
+            {/* Steps builder */}
+            <div className="mcx-editor-section">
+              <div className="mcx-editor-head">
+                <span className="pp-eyebrow">Sequence steps</span>
+                <span className="pp-eyebrow">{editData.steps?.length || 0} actions</span>
+              </div>
+              <div className="mcx-builder-steps">
+                {(editData.steps || []).map((step, i) => {
+                  const action = ACTION_CATALOG.find(a => a.id === step.actionId);
+                  const ActionIcon = action?.icon || Zap;
+                  return (
+                    <div key={step.id} className="mcx-builder-step" style={{ '--cat': CAT_COLORS[action?.category] || '#64748b' }}>
+                      <span className="mcx-builder-num">{i + 1}</span>
+                      <span className="mcx-builder-icon"><ActionIcon size={14} /></span>
+                      <span className="mcx-builder-name">{action?.label || step.actionId}</span>
+                      <div className="mcx-builder-params">
+                        {Object.entries(step.params || {}).map(([k, v]) => (
+                          <input
+                            key={k}
+                            className="pp-input mcx-param-input"
+                            aria-label={`${action?.label || step.actionId} ${k}`}
+                            value={v}
+                            placeholder={k}
+                            onChange={e => {
                               const steps = [...editData.steps];
                               steps[i] = { ...steps[i], params: { ...steps[i].params, [k]: e.target.value } };
                               setEditData({ ...editData, steps });
-                            }} placeholder={k} />
+                            }}
+                          />
                         ))}
-                        <button className="btn btn-xs btn-ghost" style={{ color: '#ef4444', marginLeft: 'auto' }}
-                          onClick={() => removeStep(step.id)}>✕</button>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Action catalog */}
-              <div className="form-group">
-                <label className="form-label">Add Action</label>
-                <div style={{ display: 'flex', gap: 4, marginBottom: 6, flexWrap: 'wrap' }}>
-                  {['all', ...Object.keys(CAT_COLORS)].map(cat => (
-                    <button key={cat} className={`btn btn-xs ${actionFilter === cat ? 'btn-primary' : 'btn-outline'}`}
-                      onClick={() => setActionFilter(cat)}>{cat}</button>
-                  ))}
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
-                  {ACTION_CATALOG.filter(a => actionFilter === 'all' || a.category === actionFilter).map(a => (
-                    <button key={a.id} className="btn btn-xs btn-outline" style={{ justifyContent: 'flex-start', gap: 4 }}
-                      onClick={() => addStep(a.id)}>
-                      {a.icon} {a.label}
-                    </button>
-                  ))}
-                </div>
+                      <button
+                        type="button"
+                        className="pp-icon-btn mcx-step-remove"
+                        onClick={() => removeStep(step.id)}
+                        aria-label={`Remove step ${i + 1}`}
+                      ><X size={14} /></button>
+                    </div>
+                  );
+                })}
+                {(editData.steps || []).length === 0 && (
+                  <div className="mcx-builder-empty">No steps yet — add an action below to start building the sequence.</div>
+                )}
               </div>
             </div>
-            <div className="modal-footer">
-              <button className="btn btn-outline" onClick={() => setEditMode(false)}>Cancel</button>
-              <button className="btn btn-primary" onClick={saveMacro}>💾 Save Macro</button>
+
+            {/* Action catalog */}
+            <div className="mcx-editor-section">
+              <div className="mcx-editor-head">
+                <span className="pp-eyebrow">Add action</span>
+                <span className="mcx-editor-hint">Click an action to append it to the timeline</span>
+              </div>
+              <div className="mcx-filter-row">
+                {['all', ...Object.keys(CAT_COLORS)].map(cat => (
+                  <button
+                    type="button"
+                    key={cat}
+                    className={`mcx-filter ${actionFilter === cat ? 'is-active' : ''}`}
+                    onClick={() => setActionFilter(cat)}
+                  >
+                    {cat === 'all' ? 'All' : cat}
+                  </button>
+                ))}
+              </div>
+              <div className="mcx-catalog">
+                {ACTION_CATALOG.filter(a => actionFilter === 'all' || a.category === actionFilter).map(a => {
+                  const ActionIcon = a.icon;
+                  return (
+                    <button
+                      type="button"
+                      key={a.id}
+                      className="mcx-catalog-btn"
+                      style={{ '--cat': CAT_COLORS[a.category] || '#64748b' }}
+                      onClick={() => addStep(a.id)}
+                    >
+                      <span className="mcx-catalog-icon"><ActionIcon size={14} /></span>
+                      <span>{a.label}</span>
+                      <Plus size={12} className="mcx-catalog-plus" />
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 }

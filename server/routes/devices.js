@@ -92,15 +92,28 @@ router.get('/:id/qr', authenticate, async (req, res) => {
     // Build the public-facing base URL
     let baseUrl = process.env.SERVER_URL;
     if (!baseUrl) {
-      // 1. Try to read the active Cloudflare Tunnel URL first
-      try {
-        const cfUrlFile = require('path').join(__dirname, '..', 'cloudflare_url.txt');
-        if (require('fs').existsSync(cfUrlFile)) {
-          baseUrl = require('fs').readFileSync(cfUrlFile, 'utf8').trim();
-        }
-      } catch (e) {}
+      // 1. If this request arrived through a public tunnel / reverse proxy,
+      //    use the public host the dashboard is currently being viewed on.
+      const forwardedHost = (req.get('x-forwarded-host') || '').split(',')[0].trim();
+      const requestHost = forwardedHost || req.get('host') || '';
+      const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(requestHost);
+      if (requestHost && !isLocalHost) {
+        const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
+        const proto = forwardedProto || (requestHost.includes('trycloudflare.com') ? 'https' : req.protocol);
+        baseUrl = `${proto}://${requestHost}`;
+      }
 
-      // 2. If no Cloudflare URL, fallback to LAN IP substitution
+      // 2. Otherwise try the active Cloudflare Quick Tunnel URL
+      if (!baseUrl) {
+        try {
+          const cfUrlFile = require('path').join(__dirname, '..', 'cloudflare_url.txt');
+          if (require('fs').existsSync(cfUrlFile)) {
+            baseUrl = require('fs').readFileSync(cfUrlFile, 'utf8').trim();
+          }
+        } catch (e) {}
+      }
+
+      // 3. Fall back to a LAN IP so phones on the same Wi-Fi can connect
       if (!baseUrl) {
         let host = req.get('host') || req.hostname;
         if (host.includes('localhost') || host.includes('127.0.0.1')) {
@@ -120,7 +133,7 @@ router.get('/:id/qr', authenticate, async (req, res) => {
       }
     }
     // Strip any trailing slash
-    baseUrl = baseUrl.replace(/\/+$/, '');
+    baseUrl = (baseUrl || '').replace(/\/+$/, '');
     const cameraUrl = `${baseUrl}/camera?token=${d.pairing_token}`;
     const qr = await QRCode.toDataURL(cameraUrl, { width: 400, margin: 2, color: { dark: '#00f0ff', light: '#0a0e1a' } });
     res.json({ qr, pairing_token: d.pairing_token, camera_url: cameraUrl });

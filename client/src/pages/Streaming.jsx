@@ -1,64 +1,197 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  RadioTower, Radio, ListVideo, Network, RefreshCw, Activity, Antenna, Globe2,
+  Server, MonitorPlay, ShieldCheck, Clock3, Gauge, Signal, ArrowUpRight, Router, Layers,
+} from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { streamsApi } from '../api/client';
+import { PageHeader, StatusBadge, EmptyState } from '../components/ui/kit';
+import { Reveal, SpotlightCard, CountUp, Segmented, Sparkline, Meter } from '../components/ui/motion';
+
+const STATUS_TONE = { idle: 'info', connecting: 'warn', live: 'live', error: 'neutral', ended: 'neutral' };
+
+const INFRA = [
+  {
+    title: 'WebRTC', tag: 'Active', tone: 'on', icon: Antenna,
+    description: 'Primary low-latency transport for camera uplinks and browser previews.',
+    facts: [['Protocol', 'WebRTC'], ['Signaling', 'Socket.IO'], ['NAT traversal', 'STUN / TURN configured']],
+    accent: 'lime',
+  },
+  {
+    title: 'SRT', tag: 'Architecture ready', tone: 'warn', icon: ShieldCheck,
+    description: 'Secure Reliable Transport for contribution feeds over unreliable networks.',
+    facts: [['State', 'Planned'], ['Listener', 'Not bound'], ['Recovery', 'ARQ buffer designed']],
+    accent: 'amber',
+  },
+  {
+    title: 'MediaMTX', tag: 'Optional', tone: 'neutral', icon: Server,
+    description: 'Multi-protocol media server for RTSP, RTMP, HLS and WebRTC restreaming.',
+    facts: [['Role', 'Edge relay'], ['Protocols', 'RTSP · RTMP · HLS'], ['Deployment', 'Optional sidecar']],
+    accent: 'blue',
+  },
+  {
+    title: 'NDI', tag: 'Planned', tone: 'neutral', icon: Layers,
+    description: 'Network Device Interface for LAN-based production and switcher inputs.',
+    facts: [['State', 'Roadmap'], ['Discovery', 'mDNS'], ['Direction', 'Send & receive']],
+    accent: 'violet',
+  },
+];
+
+const fmtUptime = (sec = 0) => {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m ${Math.floor(s % 60)}s`;
+};
 
 export default function Streaming() {
+  const navigate = useNavigate();
   const [streams, setStreams] = useState([]);
+  const [allCount, setAllCount] = useState(null);
   const [tab, setTab] = useState('active');
-  const load = () => streamsApi.list(tab === 'active').then(d => setStreams(d.streams || [])).catch(console.error);
-  useEffect(() => { load(); const id = setInterval(load, 10000); return () => clearInterval(id); }, [tab]);
+  const [loading, setLoading] = useState(true);
 
-  const statusColor = { idle: 'badge-info', connecting: 'badge-warning', live: 'badge-live', error: 'badge-offline', ended: 'badge-offline' };
+  const load = () => {
+    streamsApi.list(tab === 'active')
+      .then((d) => { setStreams(d.streams || []); setLoading(false); })
+      .catch(() => setLoading(false));
+  };
+  useEffect(() => {
+    setLoading(true);
+    load();
+    const id = setInterval(load, 10000);
+    return () => clearInterval(id);
+  }, [tab]);
+
+  useEffect(() => {
+    streamsApi.list(false).then((d) => setAllCount((d.streams || []).length)).catch(() => {});
+  }, []);
+
+  const summary = useMemo(() => ({
+    live: streams.filter((s) => s.status === 'live').length,
+    bitrate: streams.reduce((acc, s) => acc + (Number(s.bitrate) || 0), 0),
+    avgFps: streams.length ? Math.round(streams.reduce((acc, s) => acc + (Number(s.fps) || 0), 0) / streams.length) : 0,
+    protocols: [...new Set(streams.map((s) => s.protocol).filter(Boolean))],
+  }), [streams]);
+
+  const tabs = [
+    { value: 'active', label: 'Active', icon: Radio },
+    { value: 'all', label: 'All streams', icon: ListVideo, count: allCount ?? undefined },
+    { value: 'infra', label: 'Infrastructure', icon: Network },
+  ];
+
+  const emptyState = (
+    <EmptyState
+      icon={RadioTower}
+      title={tab === 'active' ? 'Nothing is transmitting right now' : 'No streams recorded yet'}
+      description={tab === 'active'
+        ? 'When an event goes live or an encoder connects, its transport health will appear here.'
+        : 'Streams are logged automatically as encoders connect and events launch.'}
+      action={<button type="button" className="btn btn-primary" onClick={() => navigate('/events')}>Open run of show</button>}
+    />
+  );
 
   return (
-    <div>
-      <div className="tabs">
-        <button className={`tab ${tab === 'active' ? 'active' : ''}`} onClick={() => setTab('active')}>📡 Active</button>
-        <button className={`tab ${tab === 'all' ? 'active' : ''}`} onClick={() => setTab('all')}>📋 All Streams</button>
-        <button className={`tab ${tab === 'infra' ? 'active' : ''}`} onClick={() => setTab('infra')}>🏗️ Infrastructure</button>
+    <div className="st-page">
+      <PageHeader
+        icon={RadioTower}
+        title="RadioTower"
+        accent="delivery"
+        description="Active transports, stream health and the infrastructure moving pictures out of the studio."
+        meta={(
+          <>
+            <StatusBadge tone={summary.live ? 'live' : 'neutral'} pulse={summary.live > 0}>{summary.live ? `${summary.live} live` : 'Standby'}</StatusBadge>
+            <span className="dash-meta-note"><Clock3 size={12} /> Polls every 10 seconds</span>
+          </>
+        )}
+        actions={(
+          <>
+            <button type="button" className="btn btn-sm" onClick={load}><RefreshCw size={14} /> Refresh</button>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate('/restream')}><Globe2 size={14} /> Restream destinations</button>
+          </>
+        )}
+      />
+
+      <div className="st-toolbar">
+        <Segmented options={tabs} value={tab} onChange={setTab} ariaLabel="Streaming view" />
+        {tab !== 'infra' && (
+          <div className="st-mini-stats">
+            <span><i className="dot live" /> {summary.live} live</span>
+            <span><Gauge size={13} /> {summary.bitrate.toLocaleString('en-IN')} kbps</span>
+            <span><Activity size={13} /> {summary.avgFps} fps avg</span>
+          </div>
+        )}
       </div>
 
-      {tab !== 'infra' ? (
-        streams.length === 0 ? <div className="empty-state"><div className="empty-icon">📡</div><h3>No {tab} streams</h3></div> : (
-          <div className="table-wrap">
-            <table><thead><tr><th>Stream ID</th><th>Protocol</th><th>Status</th><th>Resolution</th><th>FPS</th><th>Bitrate</th><th>Latency</th><th>Packet Loss</th><th>Uptime</th></tr></thead>
-              <tbody>{streams.map(s => (
-                <tr key={s.id}><td style={{fontFamily:'var(--mono)',fontSize:'.8rem'}}>{s.id.slice(0,8)}…</td><td><span className="badge badge-info">{s.protocol}</span></td>
-                  <td><span className={`badge ${statusColor[s.status]}`}><span className="badge-dot"></span>{s.status}</span></td>
-                  <td style={{fontFamily:'var(--mono)'}}>{s.resolution || '—'}</td><td style={{fontFamily:'var(--mono)'}}>{s.fps}</td><td style={{fontFamily:'var(--mono)'}}>{s.bitrate} kbps</td>
-                  <td style={{fontFamily:'var(--mono)'}}>{s.latency_ms}ms</td><td style={{fontFamily:'var(--mono)'}}>{s.packet_loss}%</td>
-                  <td style={{fontFamily:'var(--mono)'}}>{Math.floor(s.uptime_seconds/60)}m</td></tr>
-              ))}</tbody>
+      {tab === 'infra' ? (
+        <div className="st-infra-grid">
+          {INFRA.map((item, i) => {
+            const Icon = item.icon;
+            return (
+              <Reveal key={item.title} delay={i * 0.05}>
+                <SpotlightCard className={`st-infra pp-panel st-infra-${item.accent}`}>
+                  <div className="st-infra-head">
+                    <span className="st-infra-icon"><Icon size={19} strokeWidth={1.7} /></span>
+                    <StatusBadge tone={item.tone}>{item.tag}</StatusBadge>
+                  </div>
+                  <h3>{item.title}</h3>
+                  <p>{item.description}</p>
+                  <dl className="st-infra-facts">
+                    {item.facts.map(([k, v]) => (
+                      <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
+                    ))}
+                  </dl>
+                </SpotlightCard>
+              </Reveal>
+            );
+          })}
+        </div>
+      ) : loading ? (
+        <div className="pp-panel st-loading"><span className="dash-skel st-skel" /><span className="dash-skel st-skel" /><span className="dash-skel st-skel" /></div>
+      ) : streams.length === 0 ? emptyState : (
+        <Reveal className="pp-panel an-table-panel">
+          <div className="an-table-head">
+            <div>
+              <h3>{tab === 'active' ? 'Active transports' : 'All streams'}</h3>
+              <p>Live health metrics reported by the streaming subsystem.</p>
+            </div>
+            <span className="an-table-count"><Signal size={13} /> {streams.length} streams</span>
+          </div>
+          <div className="table-wrap an-table-wrap">
+            <table className="an-table st-table">
+              <thead>
+                <tr>
+                  <th>Stream</th><th>Protocol</th><th>Status</th><th>Resolution</th><th>FPS</th>
+                  <th>Bitrate</th><th>Latency</th><th>Loss</th><th>Uptime</th>
+                </tr>
+              </thead>
+              <tbody>
+                {streams.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      <div className="an-dev-cell">
+                        <span className="an-dev-avatar"><RadioTower size={14} /></span>
+                        <code className="an-device-id">{s.id.slice(0, 8)}…</code>
+                      </div>
+                    </td>
+                    <td><span className="badge badge-info">{s.protocol || '—'}</span></td>
+                    <td><StatusBadge tone={STATUS_TONE[s.status] || 'neutral'} pulse={s.status === 'live'}>{s.status || 'unknown'}</StatusBadge></td>
+                    <td className="mono">{s.resolution || '—'}</td>
+                    <td className="mono">{s.fps ?? '—'}</td>
+                    <td className="mono">{Number(s.bitrate || 0).toLocaleString('en-IN')} <small>kbps</small></td>
+                    <td className="mono">{s.latency_ms ?? '—'} <small>ms</small></td>
+                    <td className="mono"><span className={Number(s.packet_loss) > 2 ? 'st-loss bad' : 'st-loss'}>{s.packet_loss ?? 0}%</span></td>
+                    <td className="mono">{fmtUptime(s.uptime_seconds)}</td>
+                  </tr>
+                ))}
+              </tbody>
             </table>
           </div>
-        )
-      ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-          <div className="card">
-            <div className="card-header"><span className="card-title">🌐 WebRTC Infrastructure</span><span className="badge badge-online">Active</span></div>
-            <p style={{color:'var(--text-secondary)',fontSize:'.9rem',marginBottom:12}}>Primary streaming protocol for low-latency camera feeds.</p>
-            <div style={{display:'flex',flexDirection:'column',gap:6}}>
-              <div style={{display:'flex',justifyContent:'space-between',fontSize:'.85rem'}}><span style={{color:'var(--text-muted)'}}>Protocol</span><span>WebRTC</span></div>
-              <div style={{display:'flex',justifyContent:'space-between',fontSize:'.85rem'}}><span style={{color:'var(--text-muted)'}}>Signaling</span><span>Socket.IO</span></div>
-              <div style={{display:'flex',justifyContent:'space-between',fontSize:'.85rem'}}><span style={{color:'var(--text-muted)'}}>STUN/TURN</span><span>Configured</span></div>
-            </div>
+          <div className="st-table-foot">
+            <span><MonitorPlay size={13} /> Program output is served at <code>/output/pgm</code></span>
+            <button type="button" className="dash-link" onClick={() => window.open('/output/pgm', '_blank', 'noopener')}>Open clean feed <ArrowUpRight size={13} /></button>
           </div>
-          <div className="card">
-            <div className="card-header"><span className="card-title">📡 SRT (Future)</span><span className="badge badge-warning">Planned</span></div>
-            <p style={{color:'var(--text-secondary)',fontSize:'.9rem',marginBottom:12}}>Secure Reliable Transport for professional broadcast feeds.</p>
-            <div style={{display:'flex',flexDirection:'column',gap:6}}>
-              <div style={{display:'flex',justifyContent:'space-between',fontSize:'.85rem'}}><span style={{color:'var(--text-muted)'}}>Status</span><span style={{color:'var(--orange)'}}>Architecture Ready</span></div>
-              <div style={{display:'flex',justifyContent:'space-between',fontSize:'.85rem'}}><span style={{color:'var(--text-muted)'}}>Port</span><span>—</span></div>
-            </div>
-          </div>
-          <div className="card">
-            <div className="card-header"><span className="card-title">🖥️ MediaMTX</span><span className="badge badge-warning">Optional</span></div>
-            <p style={{color:'var(--text-secondary)',fontSize:'.9rem',marginBottom:12}}>Multi-protocol media server for RTSP/RTMP/HLS/WebRTC restreaming.</p>
-          </div>
-          <div className="card">
-            <div className="card-header"><span className="card-title">📺 NDI (Future)</span><span className="badge badge-offline">Planned</span></div>
-            <p style={{color:'var(--text-secondary)',fontSize:'.9rem',marginBottom:12}}>Network Device Interface for LAN-based production workflows.</p>
-          </div>
-        </div>
+        </Reveal>
       )}
     </div>
   );

@@ -1,4 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  Disc3, Circle, Square, SlidersHorizontal, HardDrive, Clapperboard,
+  Camera, History, FolderOpen, CheckCircle2, Loader2, CircleAlert, Database,
+} from 'lucide-react';
+import { PageHeader, StatusBadge, EmptyState, SectionLabel } from '../components/ui/kit';
+import { Meter, Toggle } from '../components/ui/motion';
+import { useToast } from '../components/ui/Toast';
 
 /* ═══════════════════════════════════════════════════════════
    RECORDING MANAGER — ISO Recording, File Naming, Encoding
@@ -19,6 +26,7 @@ const QUALITIES = [
 ];
 
 export default function RecordingManager() {
+  const toast = useToast();
   const [recordings, setRecordings] = useState([
     { id: 'r1', name: 'Sunday_Service_2025-09-14', status: 'idle', format: 'mp4', quality: 'standard', source: 'PGM', duration: 0, fileSize: 0, startedAt: null, path: 'D:/Recordings/', isoTracks: [] },
   ]);
@@ -62,14 +70,45 @@ export default function RecordingManager() {
   const startRecording = () => {
     setGlobalRecording(true);
     setElapsed(0);
-    setRecordings(prev => prev.map(r => r.status === 'idle' ? { ...r, status: 'recording', startedAt: new Date().toISOString() } : r));
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    setRecordings(prev => {
+      const hasIdle = prev.some(r => r.status === 'idle');
+      if (hasIdle) {
+        return prev.map(r => r.status === 'idle' ? {
+          ...r,
+          status: 'recording',
+          startedAt: now.toISOString(),
+          format: settings.format,
+          quality: settings.quality,
+          path: settings.path,
+        } : r);
+      }
+      return [...prev, {
+        id: `r-${Date.now()}`,
+        name: `Recording_${stamp}`,
+        status: 'recording',
+        format: settings.format,
+        quality: settings.quality,
+        source: 'PGM',
+        duration: 0,
+        fileSize: 0,
+        startedAt: now.toISOString(),
+        path: settings.path,
+        isoTracks: [],
+      }];
+    });
     if (isoEnabled) setIsoSources(prev => prev.map(s => s.enabled ? { ...s, recording: true } : s));
+    toast.success('Recording started', { title: 'Program + ISO' });
   };
 
   const stopRecording = () => {
     setGlobalRecording(false);
-    setRecordings(prev => prev.map(r => r.status === 'recording' ? { ...r, status: 'completed', duration: elapsed } : r));
+    setRecordings(prev => prev.map(r => r.status === 'recording'
+      ? { ...r, status: 'completed', duration: elapsed, fileSize: elapsed * 2000000 }
+      : r));
     setIsoSources(prev => prev.map(s => ({ ...s, recording: false })));
+    toast.info('Recording stopped and saved', { title: formatTime(elapsed) });
   };
 
   const formatTime = (s) => {
@@ -83,136 +122,274 @@ export default function RecordingManager() {
   };
 
   const diskPercent = Math.round((diskSpace.used / diskSpace.total) * 100);
+  const diskColor = diskPercent > 90 ? '#ff5b52' : diskPercent > 70 ? '#ffb454' : '#d3ff4f';
+  const currentFormat = FORMATS.find(f => f.id === settings.format);
+  const currentQuality = QUALITIES.find(q => q.id === settings.quality);
+  const enabledIso = isoSources.filter(s => s.enabled).length;
+  const activeRec = recordings.find(r => r.status === 'recording');
 
   return (
-    <div className="rec-mgr">
-      <div className="rec-header">
-        <div>
-          <h2 style={{ margin: 0, fontSize: '1.3rem' }}>⏺️ Recording Manager</h2>
-          <p style={{ margin: 0, fontSize: '.78rem', color: 'var(--text-muted)' }}>ISO recording, encoding settings, and file management</p>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {!globalRecording ? (
-            <button className="btn btn-sm btn-danger" onClick={startRecording}>⏺ Start Recording</button>
-          ) : (
-            <button className="btn btn-sm btn-outline" style={{ color: '#ef4444', borderColor: '#ef4444' }} onClick={stopRecording}>⏹ Stop Recording</button>
-          )}
-        </div>
-      </div>
+    <div className="recx-page">
+      <PageHeader
+        icon={Disc3}
+        title="Recording"
+        accent="manager"
+        description="Capture program and ISO feeds with predictable file naming, encoding presets and live storage headroom."
+        meta={(
+          <>
+            <StatusBadge tone={globalRecording ? 'live' : 'neutral'} pulse={globalRecording}>
+              {globalRecording ? `Recording · ${formatTime(elapsed)}` : 'Recorder idle'}
+            </StatusBadge>
+            <StatusBadge tone="accent" dot={false}>{currentFormat?.label} · {currentQuality?.label}</StatusBadge>
+            <StatusBadge tone="neutral">{formatBytes(diskSpace.free)} free</StatusBadge>
+          </>
+        )}
+        actions={!globalRecording ? (
+          <button type="button" className="recx-rec-btn is-start" onClick={startRecording}>
+            <Circle size={13} fill="currentColor" /> Start recording
+          </button>
+        ) : (
+          <button type="button" className="recx-rec-btn is-stop" onClick={stopRecording}>
+            <Square size={12} fill="currentColor" /> Stop recording
+          </button>
+        )}
+      />
 
-      {/* Recording Status Bar */}
       {globalRecording && (
-        <div className="rec-status-bar">
-          <div className="rec-status-indicator">
-            <span className="rec-dot"></span>
-            <span style={{ fontWeight: 800 }}>REC</span>
+        <section className="pp-panel recx-livebar" aria-live="polite">
+          <div className="recx-livebar-main">
+            <span className="recx-live-chip"><i /> REC</span>
+            <span className="recx-live-timer mono">{formatTime(elapsed)}</span>
+            <span className="recx-live-size mono">~{formatBytes(elapsed * 2000000)}</span>
           </div>
-          <span className="rec-timer">{formatTime(elapsed)}</span>
-          <span className="rec-file-size">~{formatBytes(elapsed * 2000000)}</span>
-          <span style={{ fontSize: '.7rem', color: 'var(--text-muted)' }}>
-            {FORMATS.find(f => f.id === settings.format)?.label} · {QUALITIES.find(q => q.id === settings.quality)?.label}
-          </span>
-        </div>
+          <div className="recx-livebar-meta">
+            <span><i className="dot live" /> {activeRec?.name || 'Program recording'}</span>
+            <span className="mono">{currentFormat?.label} · {currentQuality?.label} · {currentQuality?.bitrate}</span>
+            {isoEnabled && <span className="recx-live-iso"><i className="dot live" /> {enabledIso} ISO tracks</span>}
+          </div>
+        </section>
       )}
 
-      <div className="rec-layout">
-        {/* Settings Panel */}
-        <div className="rec-settings-panel">
-          <div className="rec-section-title">⚙️ Encoding Settings</div>
-          <div className="rec-settings-grid">
-            <div className="form-group">
-              <label className="form-label">Format</label>
-              <select className="form-input" value={settings.format} disabled={globalRecording} onChange={e => setSettings({...settings, format: e.target.value})}>
-                {FORMATS.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
-              </select>
+      <div className="recx-layout">
+        <div className="recx-col">
+          {/* Encoding settings */}
+          <section className="pp-panel">
+            <div className="recx-panel-head">
+              <div className="recx-panel-title">
+                <span className="recx-panel-icon"><SlidersHorizontal size={16} /></span>
+                <div>
+                  <h2>Encoding settings</h2>
+                  <p>Applied to the next recording take.</p>
+                </div>
+              </div>
+              {globalRecording && <StatusBadge tone="warn" dot={false}>Locked while recording</StatusBadge>}
             </div>
-            <div className="form-group">
-              <label className="form-label">Quality</label>
-              <select className="form-input" value={settings.quality} disabled={globalRecording} onChange={e => setSettings({...settings, quality: e.target.value})}>
-                {QUALITIES.map(q => <option key={q.id} value={q.id}>{q.label} ({q.bitrate})</option>)}
-              </select>
+            <div className="recx-form">
+              <div className="recx-field">
+                <label htmlFor="rec-format">Container &amp; codec</label>
+                <select
+                  id="rec-format"
+                  className="pp-input"
+                  value={settings.format}
+                  disabled={globalRecording}
+                  onChange={e => setSettings({ ...settings, format: e.target.value })}
+                >
+                  {FORMATS.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
+                </select>
+                <span className="recx-hint">{currentFormat?.ext} · {currentFormat?.codec}</span>
+              </div>
+              <div className="recx-field">
+                <label htmlFor="rec-quality">Quality preset</label>
+                <select
+                  id="rec-quality"
+                  className="pp-input"
+                  value={settings.quality}
+                  disabled={globalRecording}
+                  onChange={e => setSettings({ ...settings, quality: e.target.value })}
+                >
+                  {QUALITIES.map(q => <option key={q.id} value={q.id}>{q.label} ({q.bitrate})</option>)}
+                </select>
+                <span className="recx-hint">{currentQuality?.resolution} · {currentQuality?.bitrate}</span>
+              </div>
+              <div className="recx-field recx-span-2">
+                <label htmlFor="rec-path">Save path</label>
+                <div className="pp-input-icon">
+                  <FolderOpen size={15} />
+                  <input
+                    id="rec-path"
+                    className="pp-input mono"
+                    value={settings.path}
+                    onChange={e => setSettings({ ...settings, path: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="recx-field recx-span-2">
+                <label htmlFor="rec-naming">File naming template</label>
+                <input
+                  id="rec-naming"
+                  className="pp-input mono"
+                  value={settings.namingTemplate}
+                  onChange={e => setSettings({ ...settings, namingTemplate: e.target.value })}
+                  disabled={globalRecording}
+                />
+                <span className="recx-hint">Variables: <code>{'{event}'}</code> <code>{'{date}'}</code> <code>{'{time}'}</code> <code>{'{cam}'}</code></span>
+              </div>
+              <div className="recx-field">
+                <label htmlFor="rec-split">Auto-split (minutes)</label>
+                <input
+                  id="rec-split"
+                  className="pp-input mono"
+                  type="number"
+                  min="0"
+                  value={settings.splitDuration}
+                  disabled={globalRecording}
+                  onChange={e => setSettings({ ...settings, splitDuration: parseInt(e.target.value, 10) || 0 })}
+                />
+                <span className="recx-hint">0 keeps one continuous file.</span>
+              </div>
+              <div className="recx-field">
+                <span className="recx-field-label">Sample filename</span>
+                <div className="recx-filename mono">
+                  {settings.namingTemplate
+                    .replace('{event}', 'Sunday_Service')
+                    .replace('{date}', '2025-09-14')
+                    .replace('{time}', '09-00')
+                    .replace('{cam}', 'PGM')}{currentFormat?.ext}
+                </div>
+              </div>
             </div>
-            <div className="form-group">
-              <label className="form-label">Save Path</label>
-              <input className="form-input" value={settings.path} onChange={e => setSettings({...settings, path: e.target.value})} />
-            </div>
-            <div className="form-group">
-              <label className="form-label">File Naming Template</label>
-              <input className="form-input" value={settings.namingTemplate} onChange={e => setSettings({...settings, namingTemplate: e.target.value})} />
-              <div style={{ fontSize: '.6rem', color: 'var(--text-muted)', marginTop: 2 }}>Variables: {'{event}'}, {'{date}'}, {'{time}'}, {'{cam}'}</div>
-            </div>
-            <div className="form-group">
-              <label className="form-label">Auto-Split (minutes, 0=off)</label>
-              <input className="form-input" type="number" value={settings.splitDuration} onChange={e => setSettings({...settings, splitDuration: parseInt(e.target.value) || 0})} />
-            </div>
-          </div>
+          </section>
 
-          {/* Disk Space */}
-          <div className="rec-section-title" style={{ marginTop: 12 }}>💾 Storage</div>
-          <div className="rec-disk">
-            <div className="rec-disk-bar">
-              <div className="rec-disk-fill" style={{
-                width: `${diskPercent}%`,
-                background: diskPercent > 90 ? '#ef4444' : diskPercent > 70 ? '#fbbf24' : '#4ade80',
-              }}></div>
+          {/* Storage */}
+          <section className="pp-panel">
+            <div className="recx-panel-head">
+              <div className="recx-panel-title">
+                <span className="recx-panel-icon"><HardDrive size={16} /></span>
+                <div>
+                  <h2>Storage</h2>
+                  <p>Local recording volume · {settings.path}</p>
+                </div>
+              </div>
+              <StatusBadge tone={diskPercent > 90 ? 'live' : diskPercent > 70 ? 'warn' : 'on'} dot={false}>
+                {diskPercent}% used
+              </StatusBadge>
             </div>
-            <div className="rec-disk-info">
-              <span>{formatBytes(diskSpace.used)} used</span>
-              <span>{formatBytes(diskSpace.free)} free</span>
-              <span>{formatBytes(diskSpace.total)} total</span>
+            <div className="recx-storage">
+              <div className="recx-storage-top">
+                <div>
+                  <span className="pp-eyebrow">Available space</span>
+                  <strong className="recx-storage-free mono">{formatBytes(diskSpace.free)}</strong>
+                </div>
+                <span className="recx-storage-total mono">{formatBytes(diskSpace.total)} volume</span>
+              </div>
+              <Meter value={diskPercent} color={diskColor} height={8} />
+              <div className="recx-storage-stats">
+                <div><span>Used</span><strong className="mono">{formatBytes(diskSpace.used)}</strong></div>
+                <div><span>Free</span><strong className="mono">{formatBytes(diskSpace.free)}</strong></div>
+                <div><span>Write speed</span><strong className="mono">{globalRecording ? '~2.0 MB/s' : 'Standby'}</strong></div>
+              </div>
+              {diskPercent > 85 && (
+                <div className="recx-storage-warn"><CircleAlert size={14} /> Storage is above 85% — archive completed recordings soon.</div>
+              )}
             </div>
-          </div>
+          </section>
         </div>
 
-        {/* ISO Recording */}
-        <div className="rec-iso-panel">
-          <div className="rec-section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span>🎬 ISO Recording</span>
-            <button className={`btn btn-xs ${isoEnabled ? 'btn-primary' : 'btn-outline'}`} onClick={() => setIsoEnabled(!isoEnabled)} disabled={globalRecording}>
-              {isoEnabled ? 'ISO ON' : 'ISO OFF'}
-            </button>
-          </div>
-          <p style={{ fontSize: '.72rem', color: 'var(--text-muted)', margin: '0 0 8px' }}>
-            Record individual camera sources alongside the program output
-          </p>
-          <div className="rec-iso-grid">
-            {isoSources.map(s => (
-              <div key={s.id} className={`rec-iso-card ${s.recording ? 'recording' : ''}`}>
-                <div className="rec-iso-top">
-                  <span className="rec-iso-name">{s.name}</span>
-                  {s.recording && <span className="rec-iso-badge">⏺ REC</span>}
+        <div className="recx-col">
+          {/* ISO Recording */}
+          <section className="pp-panel">
+            <div className="recx-panel-head">
+              <div className="recx-panel-title">
+                <span className="recx-panel-icon"><Clapperboard size={16} /></span>
+                <div>
+                  <h2>ISO recording</h2>
+                  <p>Record individual camera sources alongside program.</p>
                 </div>
-                <div className="rec-iso-preview">
-                  <span style={{ fontSize: '1.5rem', opacity: 0.3 }}>📹</span>
-                </div>
-                <label className="rec-iso-toggle">
-                  <input type="checkbox" checked={s.enabled} disabled={globalRecording}
-                    onChange={() => setIsoSources(prev => prev.map(i => i.id === s.id ? { ...i, enabled: !i.enabled } : i))} />
-                  <span>{s.enabled ? 'Enabled' : 'Disabled'}</span>
-                </label>
               </div>
-            ))}
-          </div>
-        </div>
+              <div className="recx-iso-switch">
+                <span className="mono">{isoEnabled ? `${enabledIso} on` : 'Off'}</span>
+                <Toggle
+                  checked={isoEnabled}
+                  onChange={() => setIsoEnabled(v => !v)}
+                  disabled={globalRecording}
+                  label="Toggle ISO recording"
+                />
+              </div>
+            </div>
+            <div className="recx-iso-grid">
+              {isoSources.map(s => (
+                <div key={s.id} className={`recx-iso ${s.recording ? 'is-recording' : ''} ${s.enabled ? 'is-enabled' : ''}`}>
+                  <div className="recx-iso-preview">
+                    <Camera size={20} strokeWidth={1.4} />
+                    <span className="recx-iso-index mono">{s.name}</span>
+                    {s.recording && <span className="recx-iso-rec"><i /> REC</span>}
+                  </div>
+                  <div className="recx-iso-foot">
+                    <span className={`recx-iso-state ${s.enabled ? 'on' : ''}`}>{s.enabled ? 'Armed' : 'Disabled'}</span>
+                    <Toggle
+                      size="sm"
+                      checked={s.enabled}
+                      disabled={globalRecording}
+                      onChange={() => setIsoSources(prev => prev.map(i => i.id === s.id ? { ...i, enabled: !i.enabled } : i))}
+                      label={`Toggle ${s.name} ISO recording`}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+            {!isoEnabled && (
+              <p className="recx-iso-note">Turn ISO recording on to arm the selected camera feeds. Choices are locked while recording.</p>
+            )}
+          </section>
 
-        {/* Recording History */}
-        <div className="rec-history-panel">
-          <div className="rec-section-title">📋 Recording History</div>
-          {recordings.map(r => (
-            <div key={r.id} className="rec-history-item">
-              <div className="rec-history-status">
-                {r.status === 'recording' ? <span className="badge badge-danger" style={{ fontSize: '.55rem' }}>⏺ REC</span> :
-                 r.status === 'completed' ? <span className="badge badge-online" style={{ fontSize: '.55rem' }}>✓ Done</span> :
-                 <span className="badge badge-default" style={{ fontSize: '.55rem' }}>Idle</span>}
-              </div>
-              <div className="rec-history-info">
-                <div style={{ fontWeight: 700, fontSize: '.8rem' }}>{r.name}</div>
-                <div style={{ fontSize: '.65rem', color: 'var(--text-muted)' }}>
-                  {r.startedAt ? new Date(r.startedAt).toLocaleString('en-IN') : 'Not started'} · {r.duration ? formatTime(r.duration) : '—'}
+          {/* Recording History */}
+          <section className="pp-panel">
+            <div className="recx-panel-head">
+              <div className="recx-panel-title">
+                <span className="recx-panel-icon"><History size={16} /></span>
+                <div>
+                  <h2>Recording history</h2>
+                  <p>{recordings.length} {recordings.length === 1 ? 'take' : 'takes'} on this station.</p>
                 </div>
               </div>
             </div>
-          ))}
+            {recordings.length === 0 ? (
+              <EmptyState
+                compact
+                icon={Database}
+                title="No recordings yet"
+                description="Start a recording to build your take history."
+              />
+            ) : (
+              <div className="recx-history">
+                {recordings.map(r => (
+                  <div key={r.id} className="recx-history-row">
+                    <div className="recx-history-main">
+                      <div className="recx-history-name">
+                        <strong>{r.name}</strong>
+                        {r.status === 'recording' ? (
+                          <StatusBadge tone="live" pulse>REC</StatusBadge>
+                        ) : r.status === 'completed' ? (
+                          <StatusBadge tone="on"><CheckCircle2 size={11} /> Done</StatusBadge>
+                        ) : (
+                          <StatusBadge tone="neutral">Idle</StatusBadge>
+                        )}
+                      </div>
+                      <span className="recx-history-meta">
+                        {r.startedAt ? new Date(r.startedAt).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Not started'}
+                        {' · '}{r.duration ? formatTime(r.duration) : '—'}
+                        {' · '}{(FORMATS.find(f => f.id === r.format)?.label || r.format)}
+                      </span>
+                    </div>
+                    <div className="recx-history-side mono">
+                      <span>{r.status === 'completed' ? formatBytes(r.duration * 2000000) : r.status === 'recording' ? `~${formatBytes(elapsed * 2000000)}` : '—'}</span>
+                      <span className="recx-history-path">{r.path}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       </div>
     </div>

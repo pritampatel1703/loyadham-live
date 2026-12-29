@@ -68,11 +68,20 @@ const { initDatabase } = require('./db/database');
     
     // Disable Nagle's algorithm on sockets for immediate packet dispatch
     if (req.socket) req.socket.setNoDelay(true);
-    if (res.socket) res.socket.setNoDelay(true);
+    if (res.socket) {
+      res.socket.setNoDelay(true);
+      res.socket.setKeepAlive(true, 10000);
+    }
 
     const http = require('http');
     const proxyReq = http.get(targetUrl, { agent: false }, (proxyRes) => {
-      if (proxyRes.socket) proxyRes.socket.setNoDelay(true);
+      if (proxyRes.socket) {
+        proxyRes.socket.setNoDelay(true);
+        proxyRes.socket.setKeepAlive(true, 10000);
+      }
+      proxyRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
 
       const headers = { ...proxyRes.headers };
       headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
@@ -88,7 +97,13 @@ const { initDatabase } = require('./db/database');
     proxyReq.on('error', (err) => {
       if (!res.headersSent) {
         res.status(500).send('RTMP Proxy Error: ' + err.message);
+      } else {
+        res.destroy();
       }
+    });
+
+    res.on('error', () => {
+      proxyReq.destroy();
     });
 
     req.on('close', () => {

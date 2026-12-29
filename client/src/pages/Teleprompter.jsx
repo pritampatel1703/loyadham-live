@@ -1,21 +1,38 @@
-import { useState, useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ScrollText, Play, Pause, RotateCcw, Minus, Plus, FlipHorizontal2, Type,
+  Palette, FileText, Pencil, Keyboard, BookOpen, Scroll, Gauge,
+} from 'lucide-react';
+import { PageHeader, StatusBadge, EmptyState, Kbd } from '../components/ui/kit';
+import Modal from '../components/ui/Modal';
 
 /* ═══════════════════════════════════════════════════════════
    TELEPROMPTER — Script Feed for On-Camera Talent
    ═══════════════════════════════════════════════════════════ */
 
+const DEFAULT_SCRIPTS = [
+  { id: 'script-1', title: 'Welcome Script', text: 'नमस्ते और स्वागत है आपका इस विशेष प्रसारण में। \n\nWelcome to today\'s special broadcast from Loyadham.\n\nWe are honored to have you join us for this auspicious occasion. Please stay tuned as we begin our program.\n\nThanks to all our volunteers and technical crew for making this broadcast possible.\n\nLet us begin with a prayer...', cuePoints: [0, 3, 6] },
+  { id: 'script-2', title: 'Closing Script', text: 'Thank you for watching today\'s broadcast.\n\nWe hope you were blessed and inspired by today\'s program.\n\nPlease join us again next week for another special event.\n\nJay Swaminarayan!\n\nजय स्वामिनारायण!', cuePoints: [0, 4] },
+];
+
+const SHORTCUTS = [
+  { keys: ['Space'], label: 'Play / pause scroll' },
+  { keys: ['↑'], label: 'Speed up' },
+  { keys: ['↓'], label: 'Slow down' },
+  { keys: ['Home'], label: 'Jump to top' },
+  { keys: ['End'], label: 'Jump to bottom' },
+];
+
 export default function Teleprompter() {
-  const [scripts, setScripts] = useState([
-    { id: 'script-1', title: 'Welcome Script', text: 'नमस्ते और स्वागत है आपका इस विशेष प्रसारण में। \n\nWelcome to today\'s special broadcast from Loyadham.\n\nWe are honored to have you join us for this auspicious occasion. Please stay tuned as we begin our program.\n\nThanks to all our volunteers and technical crew for making this broadcast possible.\n\nLet us begin with a prayer...', cuePoints: [0, 3, 6] },
-    { id: 'script-2', title: 'Closing Script', text: 'Thank you for watching today\'s broadcast.\n\nWe hope you were blessed and inspired by today\'s program.\n\nPlease join us again next week for another special event.\n\nJay Swaminarayan! 🙏\n\nजय स्वामिनारायण! 🙏', cuePoints: [0, 4] },
-  ]);
-  const [activeScript, setActiveScript] = useState(null);
+  const [scripts, setScripts] = useState(DEFAULT_SCRIPTS);
+  const [activeScript, setActiveScript] = useState(DEFAULT_SCRIPTS[0]);
   const [scrollSpeed, setScrollSpeed] = useState(2);
   const [isScrolling, setIsScrolling] = useState(false);
   const [mirror, setMirror] = useState(false);
   const [fontSize, setFontSize] = useState(48);
   const [textColor, setTextColor] = useState('#ffffff');
   const [bgColor, setBgColor] = useState('#000000');
+  const [editorOpen, setEditorOpen] = useState(false);
   const [editScript, setEditScript] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [editText, setEditText] = useState('');
@@ -28,7 +45,7 @@ export default function Teleprompter() {
         if (scrollRef.current) {
           scrollRef.current.scrollTop += scrollSpeed;
           // Stop at bottom
-          if (scrollRef.current.scrollTop >= scrollRef.current.scrollHeight - scrollRef.current.clientHeight) {
+          if (scrollRef.current.scrollTop >= scrollRef.current.scrollHeight - scrollRef.current.clientHeight - 1) {
             setIsScrolling(false);
           }
         }
@@ -42,7 +59,8 @@ export default function Teleprompter() {
   // Keyboard shortcuts
   useEffect(() => {
     const handler = (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
       if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); setIsScrolling(prev => !prev); }
       if (e.key === 'ArrowUp') { e.preventDefault(); setScrollSpeed(prev => Math.min(prev + 0.5, 10)); }
       if (e.key === 'ArrowDown') { e.preventDefault(); setScrollSpeed(prev => Math.max(prev - 0.5, 0.5)); }
@@ -53,125 +71,297 @@ export default function Teleprompter() {
     return () => window.removeEventListener('keydown', handler);
   }, []);
 
+  const resetScroll = () => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    setIsScrolling(false);
+  };
+
+  const selectScript = (s) => {
+    setActiveScript(s);
+    resetScroll();
+  };
+
+  const openNew = () => {
+    setEditScript(null);
+    setEditTitle('');
+    setEditText('');
+    setEditorOpen(true);
+  };
+
+  const openEdit = (s) => {
+    setEditScript(s);
+    setEditTitle(s.title);
+    setEditText(s.text);
+    setEditorOpen(true);
+  };
+
   const saveScript = () => {
     if (!editTitle.trim()) return;
     if (editScript) {
-      setScripts(prev => prev.map(s => s.id === editScript.id ? { ...s, title: editTitle, text: editText } : s));
+      const updated = { ...editScript, title: editTitle.trim(), text: editText };
+      setScripts(prev => prev.map(s => s.id === editScript.id ? updated : s));
+      setActiveScript(prev => (prev?.id === editScript.id ? updated : prev));
     } else {
-      setScripts(prev => [...prev, { id: `script-${Date.now()}`, title: editTitle, text: editText, cuePoints: [] }]);
+      const fresh = { id: `script-${Date.now()}`, title: editTitle.trim(), text: editText, cuePoints: [] };
+      setScripts(prev => [...prev, fresh]);
+      setActiveScript(fresh);
+      resetScroll();
     }
+    setEditorOpen(false);
     setEditScript(null);
     setEditTitle('');
     setEditText('');
   };
 
+  const lines = activeScript ? activeScript.text.split('\n') : [];
+
   return (
-    <div className="teleprompter-page">
-      {/* Control Bar */}
-      <div className="tp-controls">
-        <div className="tp-controls-left">
-          <h2 style={{ margin: 0, fontSize: '1.1rem' }}>📜 Teleprompter</h2>
+    <div className="tpx-page">
+      <PageHeader
+        icon={ScrollText}
+        title="Teleprompter"
+        accent="stage"
+        description="Feed scripts to on-camera talent with smooth auto-scroll, mirror mode and live type controls. Space toggles scroll at any time."
+        meta={(
+          <>
+            <StatusBadge tone={isScrolling ? 'live' : 'neutral'} pulse={isScrolling}>
+              {isScrolling ? 'Scrolling' : 'Paused'}
+            </StatusBadge>
+            <StatusBadge tone="accent" dot={false}>{scripts.length} scripts</StatusBadge>
+            <StatusBadge tone="neutral">{scrollSpeed.toFixed(1)}× · {fontSize}px</StatusBadge>
+          </>
+        )}
+        actions={(
+          <button type="button" className="pp-cta pp-cta-sm" onClick={openNew}>
+            <Plus size={15} /> New script
+          </button>
+        )}
+      />
+
+      <section className="pp-panel tpx-deck" aria-label="Prompter controls">
+        <div className="tpx-transport">
+          <button
+            type="button"
+            className={`tpx-play ${isScrolling ? 'is-stop' : ''}`}
+            onClick={() => setIsScrolling(v => !v)}
+            aria-pressed={isScrolling}
+          >
+            {isScrolling ? <Pause size={16} /> : <Play size={16} />}
+            {isScrolling ? 'Pause scroll' : 'Start scroll'}
+          </button>
+          <button type="button" className="pp-cta-ghost tpx-reset" onClick={resetScroll}>
+            <RotateCcw size={14} /> Reset
+          </button>
         </div>
-        <div className="tp-controls-center">
-          <button className={`btn btn-sm ${isScrolling ? 'btn-danger' : 'btn-primary'}`} onClick={() => setIsScrolling(!isScrolling)}>
-            {isScrolling ? '⏸ Pause' : '▶ Scroll'}
-          </button>
-          <button className="btn btn-sm btn-outline" onClick={() => { if (scrollRef.current) scrollRef.current.scrollTop = 0; setIsScrolling(false); }}>
-            ⏮ Reset
-          </button>
-          <div className="tp-speed">
-            <span style={{ fontSize: '.7rem' }}>Speed</span>
-            <input type="range" min="0.5" max="10" step="0.5" value={scrollSpeed}
-              style={{ width: 100, accentColor: 'var(--accent)' }}
-              onChange={e => setScrollSpeed(parseFloat(e.target.value))} />
-            <span style={{ fontSize: '.7rem', fontFamily: 'var(--mono)' }}>{scrollSpeed}x</span>
+
+        <div className="tpx-deck-divider" aria-hidden="true" />
+
+        <div className="tpx-speed">
+          <div className="tpx-control-head">
+            <span><Gauge size={13} /> Scroll speed</span>
+            <strong className="mono">{scrollSpeed.toFixed(1)}×</strong>
+          </div>
+          <div className="tpx-range-row">
+            <span>Slow</span>
+            <input
+              type="range"
+              min="0.5"
+              max="10"
+              step="0.5"
+              value={scrollSpeed}
+              onChange={e => setScrollSpeed(parseFloat(e.target.value))}
+              aria-label="Scroll speed"
+              style={{ '--fill': `${((scrollSpeed - 0.5) / 9.5) * 100}%` }}
+            />
+            <span>Fast</span>
           </div>
         </div>
-        <div className="tp-controls-right">
-          <button className={`btn btn-xs ${mirror ? 'btn-primary' : 'btn-outline'}`} onClick={() => setMirror(!mirror)}>
-            🪞 Mirror
+
+        <div className="tpx-deck-divider" aria-hidden="true" />
+
+        <div className="tpx-display-controls">
+          <button
+            type="button"
+            className={`mvx-chip ${mirror ? 'is-on' : ''}`}
+            aria-pressed={mirror}
+            onClick={() => setMirror(v => !v)}
+            title="Mirror text for beam-splitter glass"
+          >
+            <FlipHorizontal2 size={14} />
+            <span>Mirror</span>
+            <i className="mvx-chip-dot" />
           </button>
-          <div className="tp-font-control">
-            <button className="btn btn-xs btn-outline" onClick={() => setFontSize(prev => Math.max(prev - 4, 16))}>A-</button>
-            <span style={{ fontSize: '.7rem', minWidth: 30, textAlign: 'center' }}>{fontSize}px</span>
-            <button className="btn btn-xs btn-outline" onClick={() => setFontSize(prev => Math.min(prev + 4, 120))}>A+</button>
+
+          <div className="tpx-font">
+            <Type size={14} />
+            <button type="button" className="tpx-step" onClick={() => setFontSize(prev => Math.max(prev - 4, 16))} aria-label="Decrease font size"><Minus size={13} /></button>
+            <span className="mono">{fontSize}px</span>
+            <button type="button" className="tpx-step" onClick={() => setFontSize(prev => Math.min(prev + 4, 120))} aria-label="Increase font size"><Plus size={13} /></button>
           </div>
-          <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} title="Text color" style={{ width: 28, height: 28, border: 'none', cursor: 'pointer' }} />
-          <input type="color" value={bgColor} onChange={e => setBgColor(e.target.value)} title="BG color" style={{ width: 28, height: 28, border: 'none', cursor: 'pointer' }} />
+
+          <div className="tpx-colors">
+            <Palette size={14} />
+            <label className="tpx-swatch" title="Text colour" style={{ '--swatch': textColor }}>
+              <input type="color" value={textColor} onChange={e => setTextColor(e.target.value)} aria-label="Text colour" />
+            </label>
+            <label className="tpx-swatch" title="Background colour" style={{ '--swatch': bgColor }}>
+              <input type="color" value={bgColor} onChange={e => setBgColor(e.target.value)} aria-label="Background colour" />
+            </label>
+          </div>
         </div>
+      </section>
+
+      <div className="tpx-layout">
+        <aside className="pp-panel tpx-side" aria-label="Script library">
+          <div className="tpx-side-head">
+            <div>
+              <span className="pp-eyebrow">Library</span>
+              <h2>Scripts</h2>
+            </div>
+            <button type="button" className="pp-icon-btn tpx-add" onClick={openNew} aria-label="Create a new script" title="New script">
+              <Plus size={16} />
+            </button>
+          </div>
+
+          <div className="tpx-script-list">
+            {scripts.length === 0 ? (
+              <EmptyState
+                compact
+                icon={FileText}
+                title="No scripts yet"
+                description="Write your first script to start the prompter."
+                action={<button type="button" className="pp-cta pp-cta-sm" onClick={openNew}><Plus size={14} /> New script</button>}
+              />
+            ) : scripts.map(s => {
+              const active = activeScript?.id === s.id;
+              return (
+                <div key={s.id} className={`tpx-script ${active ? 'active' : ''}`}>
+                  <button type="button" className="tpx-script-main" onClick={() => selectScript(s)} aria-pressed={active}>
+                    <span className="tpx-script-icon"><FileText size={15} /></span>
+                    <span className="tpx-script-copy">
+                      <strong>{s.title}</strong>
+                      <span>{s.text.split('\n').length} lines · {s.text.trim().split(/\s+/).filter(Boolean).length} words</span>
+                    </span>
+                    {active && <span className="tpx-script-live" aria-hidden="true"><i /></span>}
+                  </button>
+                  <button type="button" className="tpx-script-edit" onClick={() => openEdit(s)} aria-label={`Edit ${s.title}`} title="Edit script">
+                    <Pencil size={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="tpx-shortcuts">
+            <div className="tpx-shortcuts-head"><Keyboard size={13} /> Keyboard shortcuts</div>
+            <ul>
+              {SHORTCUTS.map(sc => (
+                <li key={sc.label}>
+                  <span className="tpx-keys">{sc.keys.map(k => <Kbd key={k}>{k}</Kbd>)}</span>
+                  <span>{sc.label}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </aside>
+
+        <section className="pp-panel tpx-stage" aria-label="Prompter display">
+          <div className="tpx-stage-bar">
+            <div className="tpx-stage-title">
+              <span className="tpx-stage-icon"><BookOpen size={15} /></span>
+              <div>
+                <strong>{activeScript ? activeScript.title : 'No script selected'}</strong>
+                <span>{activeScript ? `${lines.length} lines loaded` : 'Pick a script from the library'}</span>
+              </div>
+            </div>
+            <div className="tpx-stage-meta">
+              <StatusBadge tone={isScrolling ? 'live' : 'neutral'}>{isScrolling ? 'Rolling' : 'Standby'}</StatusBadge>
+              <span className="tpx-stage-readout mono">{scrollSpeed.toFixed(1)}× · {fontSize}px{mirror ? ' · mirror' : ''}</span>
+            </div>
+          </div>
+
+          <div className="tpx-viewport">
+            {activeScript ? (
+              <div
+                className="tpx-screen"
+                style={{ background: bgColor, transform: mirror ? 'scaleX(-1)' : 'none' }}
+              >
+                <div ref={scrollRef} className="tpx-scroll" style={{ color: textColor, fontSize: `${fontSize}px` }}>
+                  <div className="tpx-spacer-top" aria-hidden="true" />
+                  {lines.map((line, i) => {
+                    const trimmed = line.trim();
+                    if (trimmed === '') {
+                      return <p key={i} className="tpx-line is-blank" aria-hidden="true">—</p>;
+                    }
+                    const isCue = trimmed.startsWith('#');
+                    return (
+                      <p key={i} className={`tpx-line ${isCue ? 'is-cue' : ''}`}>
+                        {trimmed.replace(/^#\s*/, '')}
+                      </p>
+                    );
+                  })}
+                  <div className="tpx-spacer-bottom" aria-hidden="true" />
+                </div>
+
+                <div className="tpx-readline" aria-hidden="true"><span /></div>
+                <div className="tpx-fade tpx-fade-top" style={{ background: `linear-gradient(to bottom, ${bgColor}, transparent)` }} aria-hidden="true" />
+                <div className="tpx-fade tpx-fade-bottom" style={{ background: `linear-gradient(to top, ${bgColor}, transparent)` }} aria-hidden="true" />
+              </div>
+            ) : (
+              <EmptyState
+                icon={ScrollText}
+                title="Select a script to begin"
+                description="Choose a script from the library or write a new one to load it onto the prompter."
+                action={<button type="button" className="pp-cta pp-cta-sm" onClick={openNew}><Plus size={14} /> New script</button>}
+              />
+            )}
+          </div>
+
+          <div className="tpx-stage-foot">
+            <span><Scroll size={13} /> Scrolls at {scrollSpeed.toFixed(1)}× · keyboard controls active</span>
+            <span className="mono">Read line at 40%</span>
+          </div>
+        </section>
       </div>
 
-      <div className="tp-layout">
-        {/* Script List */}
-        <div className="tp-sidebar">
-          <div className="tp-sidebar-header">
-            <span style={{ fontWeight: 700, fontSize: '.85rem' }}>📄 Scripts</span>
-            <button className="btn btn-xs btn-primary" onClick={() => { setEditScript(null); setEditTitle(''); setEditText(''); }}>+</button>
-          </div>
-          {scripts.map(s => (
-            <div key={s.id} className={`tp-script-item ${activeScript?.id === s.id ? 'active' : ''}`}
-              onClick={() => { setActiveScript(s); if (scrollRef.current) scrollRef.current.scrollTop = 0; setIsScrolling(false); }}>
-              <span className="tp-script-title">{s.title}</span>
-              <span className="tp-script-lines">{s.text.split('\n').length} lines</span>
-              <button className="btn btn-xs btn-ghost" onClick={(e) => { e.stopPropagation(); setEditScript(s); setEditTitle(s.title); setEditText(s.text); }}>✏️</button>
-            </div>
-          ))}
-
-          {/* Edit area */}
-          {(editScript !== null || editTitle !== undefined && editScript === null && editTitle !== '') && editScript !== undefined && (
-            <div className="tp-edit-area">
-              <input className="form-input" placeholder="Script title..." value={editTitle}
-                onChange={e => setEditTitle(e.target.value)} />
-              <textarea className="form-input" style={{ height: 120 }} placeholder="Script text..."
-                value={editText} onChange={e => setEditText(e.target.value)} />
-              <div style={{ display: 'flex', gap: 4 }}>
-                <button className="btn btn-xs btn-primary" style={{ flex: 1 }} onClick={saveScript}>Save</button>
-                <button className="btn btn-xs btn-outline" onClick={() => { setEditScript(undefined); setEditTitle(''); setEditText(''); }}>Cancel</button>
-              </div>
-            </div>
-          )}
-
-          <div className="tp-shortcuts">
-            <div className="tp-shortcut-title">⌨️ Shortcuts</div>
-            <div className="tp-shortcut-item"><kbd>Space</kbd> Play/Pause</div>
-            <div className="tp-shortcut-item"><kbd>↑</kbd> Speed +</div>
-            <div className="tp-shortcut-item"><kbd>↓</kbd> Speed −</div>
-            <div className="tp-shortcut-item"><kbd>Home</kbd> Go to top</div>
-            <div className="tp-shortcut-item"><kbd>End</kbd> Go to bottom</div>
-          </div>
+      <Modal
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        eyebrow={editScript ? 'Edit script' : 'New script'}
+        title={editScript ? 'Revise the script' : 'Write a script'}
+        size="lg"
+        footer={(
+          <>
+            <button type="button" className="pp-cta-ghost" onClick={() => setEditorOpen(false)}>Cancel</button>
+            <button type="button" className="pp-cta" onClick={saveScript} disabled={!editTitle.trim()}>Save script</button>
+          </>
+        )}
+      >
+        <div className="pp-field">
+          <label htmlFor="tp-title">Script title</label>
+          <input
+            id="tp-title"
+            className="pp-input"
+            placeholder="e.g. Opening prayer"
+            value={editTitle}
+            onChange={e => setEditTitle(e.target.value)}
+            autoFocus
+            maxLength={80}
+          />
         </div>
-
-        {/* Prompter Display */}
-        <div className="tp-display" style={{ background: bgColor, transform: mirror ? 'scaleX(-1)' : 'none' }}>
-          {activeScript ? (
-            <>
-              {/* Scroll indicator */}
-              <div className="tp-scroll-indicator">
-                <div className="tp-center-line"></div>
-              </div>
-              <div ref={scrollRef} className="tp-scroll-area" style={{ color: textColor, fontSize }}>
-                {/* Top padding */}
-                <div style={{ height: '50vh' }}></div>
-                {activeScript.text.split('\n').map((line, i) => (
-                  <p key={i} className="tp-line" style={{
-                    fontWeight: line.trim().startsWith('#') ? 800 : 400,
-                    opacity: line.trim() === '' ? 0.3 : 1,
-                  }}>
-                    {line.trim() === '' ? '—' : line}
-                  </p>
-                ))}
-                {/* Bottom padding */}
-                <div style={{ height: '50vh' }}></div>
-              </div>
-            </>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', flexDirection: 'column', gap: 12 }}>
-              <span style={{ fontSize: '4rem', opacity: 0.2 }}>📜</span>
-              <p style={{ color: textColor, opacity: 0.4, fontSize: '1.2rem' }}>Select a script to begin</p>
-            </div>
-          )}
+        <div className="pp-field tpx-editor-field">
+          <label htmlFor="tp-text">Script text</label>
+          <textarea
+            id="tp-text"
+            className="pp-textarea"
+            rows={12}
+            placeholder="Write the on-camera copy… Start a line with # to mark a cue."
+            value={editText}
+            onChange={e => setEditText(e.target.value)}
+          />
+          <span className="tpx-editor-hint">Blank lines separate beats. Lines starting with <code>#</code> are emphasised as cues.</span>
         </div>
-      </div>
+      </Modal>
     </div>
   );
 }

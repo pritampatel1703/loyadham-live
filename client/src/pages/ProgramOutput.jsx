@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useSearchParams, useParams } from 'react-router-dom';
-import mpegts from 'mpegts.js';
 import { signalingSocket, productionSocket } from '../socket';
-import { getIceConfig } from '../webrtc';
+import { getIceConfig, applyReceiverQuality } from '../webrtc';
+import { createLowLatencyFlvPlayer } from '../media/flvPlayer';
 import { devicesApi, rtmpApi } from '../api/client';
 import BroadcastGraphicItem from '../components/BroadcastGraphicsOverlay';
 
@@ -10,12 +10,21 @@ import BroadcastGraphicItem from '../components/BroadcastGraphicsOverlay';
    PROGRAM OUTPUT (PGM) — Clean Live Broadcast Feed
    ═══════════════════════════════════════════════════════════
    Pure clean feed for live output. Only renders:
-   - Camera video (WebRTC / RTMP)
+   - Camera video (WebRTC pgm-master relay from Production / RTMP)
    - Broadcast graphics overlays
    - Media playout (video/image/audio)
    - Fade to Black
    NO HUD, NO borders, NO text, NO background — just the feed.
    ═══════════════════════════════════════════════════════════ */
+
+const RELAY_KEY = 'pgm-master';
+
+function normalizePgmId(value) {
+  if (value === null || value === undefined) return null;
+  const str = String(value).trim();
+  if (!str || str === 'null' || str === 'undefined' || str === 'pgm') return null;
+  return str;
+}
 
 export default function ProgramOutput() {
   const { id: routeId } = useParams();
@@ -25,13 +34,10 @@ export default function ProgramOutput() {
     try { return localStorage.getItem('pixel_current_pgm'); } catch (_) { return null; }
   })();
 
-  const initialPgm = (routeId && routeId !== 'pgm') ? routeId : ((urlPgm && urlPgm !== 'null' && urlPgm !== 'undefined') ? urlPgm : (storedPgm && storedPgm !== 'null' && storedPgm !== 'undefined' ? storedPgm : '1'));
+  const initialPgm = normalizePgmId(routeId) || normalizePgmId(urlPgm) || normalizePgmId(storedPgm);
   const [pgmId, setPgmId] = useState(initialPgm);
-  const [previousPgmId, setPreviousPgmId] = useState(null);
   const [devices, setDevices] = useState([]);
   const [rtmpStreams, setRtmpStreams] = useState([]);
-  const [activeFeeds, setActiveFeeds] = useState({});
-  const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [fadeToBlack, setFadeToBlack] = useState(false);
 
   // Live Media Playout with CUT / FADE Transitions
@@ -51,287 +57,311 @@ export default function ProgramOutput() {
   const [legacyOverlay, setLegacyOverlay] = useState({ active: false, title: '', subtitle: '' });
 
   // Video element refs
+  const rootRef = useRef(null);
   const videoRefs = useRef({});
   const rtmpVideoRefs = useRef({});
   const rtmpPlayers = useRef({});
   const rtmpChasers = useRef({});
   const mediaVideoRef = useRef(null);
 
-  // WebRTC internals
-  const peerConns = useRef({});
-  const remoteStreams = useRef({});
-  const iceQueues = useRef({});
-  const cameraSockets = useRef({});
+  // WebRTC relay internals — a single pgm-master relay from Production.
+  // ProgramOutput never connects directly to camera rooms.
+  const relayPcRef = useRef(null);
+  const relayStreamRef = useRef(null);
+  const relayFromIdRef = useRef('');
+  const relayOfferSdpRef = useRef('');
+  const iceQueuesRef = useRef([]);
+  const offerChainRef = useRef(Promise.resolve());
+  const relayRequestTimerRef = useRef(null);
+  const relayLastRequestAtRef = useRef(0);
+  const relayLastTimeRef = useRef(-1);
+  const relayLastFrameAtRef = useRef(0);
+  const relayStallCountRef = useRef(0);
+  const videoUnlockedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const pgmIdRef = useRef(pgmId);
   pgmIdRef.current = pgmId;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
 
-  // Track whether any video element has actual playing frames
-  const [hasLiveFrames, setHasLiveFrames] = useState(false);
-  // Track whether pgm-master relay specifically has live frames
-  const [pgmMasterHasFrames, setPgmMasterHasFrames] = useState(false);
-
-  // ── Safe attach stream to video element ──
-  const safeAttachStream = useCallback((el, stream, streamId) => {
+  // ── Attach the relay stream to the primary element (frames first, audio after gesture) ──
+  const attachRelayStream = useCallback((stream) => {
+    const el = videoRefs.current[RELAY_KEY];
     if (!el || !stream) return;
-    const hasVideo = stream.getVideoTracks().length > 0;
-    if (el.srcObject === stream && (!hasVideo || el.videoWidth > 0)) {
-      if (el.paused) el.play().catch(() => {});
-      return;
+    try { el.playsInline = true; } catch (_) {}
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
     }
-    if (el.srcObject === stream) el.srcObject = null;
-    el.srcObject = stream;
-    el.muted = true;
-    const p = el.play();
-    if (p !== undefined) {
-      p.then(() => {
-        const isCurrentPgm = (streamId === 'pgm-master') || (streamId === pgmIdRef.current);
-        if (isCurrentPgm) el.muted = false;
-      }).catch(() => {
-        el.muted = true;
-        el.play().catch(() => {});
-      });
-    }
-  }, []);
-
-  // ── Force high quality on receiver side ──
-  const applyReceiverQuality = useCallback((pc) => {
-    try {
-      pc.getReceivers().forEach(receiver => {
-        if (receiver.track?.kind === 'video') {
-          const params = receiver.getParameters?.();
-          if (params) {
-            // Request max quality from sender
-            receiver.playoutDelayHint = 0;
-          }
-        }
-      });
-    } catch (_) {}
-  }, []);
-
-  // ── Embed bandwidth hint in SDP for high quality ──
-  const forceHighBitrateReceiveSDP = useCallback((sdp) => {
-    // Remove any existing bandwidth limits
-    let cleaned = sdp.replace(/b=AS:.*\r\n/g, '');
-    // Add high bitrate allowance after m=video line
-    const lines = cleaned.split('\r\n');
-    const idx = lines.findIndex(l => l.startsWith('m=video'));
-    if (idx > -1) lines.splice(idx + 1, 0, 'b=AS:15000');
-    return lines.join('\r\n');
-  }, []);
-
-  // ── Connect to camera or relay ──
-  const connectToCamera = useCallback(async (streamId) => {
-    if (!streamId) return;
-    const existing = peerConns.current[streamId];
-    if (existing && typeof existing === 'object' && existing.signalingState !== 'closed') {
-      return existing;
-    }
-
-    const room = streamId === 'pgm-master' ? 'pgm-master' : `camera-${streamId}`;
-    signalingSocket.emit('join-room', { roomId: room });
-    signalingSocket.emit('request-offer', { roomId: room });
-
-    const iceConfig = await getIceConfig();
-    const pc = new RTCPeerConnection(iceConfig);
-    peerConns.current[streamId] = pc;
-
-    pc.ontrack = (e) => {
-      const stream = e.streams[0] || remoteStreams.current[streamId] || new MediaStream();
-      if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
-      remoteStreams.current[streamId] = stream;
-
-      const videoEl = videoRefs.current[streamId];
-      if (e.track.kind === 'video') {
-        if (videoEl) safeAttachStream(videoEl, stream, streamId);
-        e.track.onunmute = () => {
-          const el = videoRefs.current[streamId];
-          if (el) safeAttachStream(el, stream, streamId);
-          setActiveFeeds(prev => ({ ...prev, [streamId]: true }));
-          if (streamId === pgmIdRef.current || streamId === 'pgm-master') {
-            setHasLiveFrames(true);
-          }
-        };
-      } else if (videoEl) {
-        safeAttachStream(videoEl, stream, streamId);
-      }
-      setActiveFeeds(prev => ({ ...prev, [streamId]: true }));
-    };
-
-    pc.onicecandidate = (e) => {
-      if (e.candidate) {
-        const target = cameraSockets.current[streamId] || (streamId === 'pgm-master' ? 'pgm-master' : `camera-${streamId}`);
-        signalingSocket.emit('ice-candidate', {
-          targetId: target,
-          candidate: e.candidate,
-          streamId,
-          deviceId: streamId
+    if (videoUnlockedRef.current) {
+      el.muted = false;
+      const p = el.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          // Unmuted autoplay blocked — keep frames running muted; next gesture unmutes
+          el.muted = true;
+          el.play().catch(() => {});
         });
       }
-    };
+    } else {
+      el.muted = true;
+      el.play().catch(() => {});
+    }
+  }, []);
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        applyReceiverQuality(pc);
+  // ── Tear down the relay PC (identity-safe so old PCs never remove new ones) ──
+  const teardownRelay = useCallback((expectedPc = null) => {
+    const pc = relayPcRef.current;
+    if (expectedPc && pc !== expectedPc) return;
+    if (pc) {
+      try { pc.onicecandidate = null; } catch (_) {}
+      try { pc.ontrack = null; } catch (_) {}
+      try { pc.onconnectionstatechange = null; } catch (_) {}
+      try { pc.oniceconnectionstatechange = null; } catch (_) {}
+      if (pc.__discTimer) { clearTimeout(pc.__discTimer); pc.__discTimer = null; }
+      if (pc.__iceFailTimer) { clearTimeout(pc.__iceFailTimer); pc.__iceFailTimer = null; }
+      try { pc.close(); } catch (_) {}
+      relayPcRef.current = null;
+      relayOfferSdpRef.current = '';
+      relayFromIdRef.current = '';
+    }
+    iceQueuesRef.current = [];
+  }, []);
+
+  // ── Ask Production for a fresh relay offer ──
+  const requestRelayOffer = useCallback((force = false) => {
+    if (!signalingSocket.connected) return;
+    const now = Date.now();
+    if (!force && now - relayLastRequestAtRef.current < 1500) return;
+    relayLastRequestAtRef.current = now;
+    signalingSocket.emit('join-room', { roomId: RELAY_KEY });
+    signalingSocket.emit('request-offer', { roomId: RELAY_KEY });
+  }, []);
+
+  const scheduleRelayRequest = useCallback((delay = 500) => {
+    if (relayRequestTimerRef.current) return;
+    relayRequestTimerRef.current = setTimeout(() => {
+      relayRequestTimerRef.current = null;
+      if (!mountedRef.current) return;
+      const pc = relayPcRef.current;
+      const state = pc?.connectionState;
+      if (pc && (state === 'connected' || state === 'connecting' || state === 'new')) return;
+      requestRelayOffer(true);
+    }, delay);
+  }, [requestRelayOffer]);
+
+  // ── Accept a relay offer from Production (serialized; later offers supersede) ──
+  const processRelayOffer = useCallback(async (payload) => {
+    const { fromId, sdp, streamId, deviceId } = payload || {};
+    const key = streamId || deviceId || '';
+    if (key && key !== RELAY_KEY) return; // Only the Production relay feeds the output
+    if (!fromId || !sdp) return;
+    const offer = typeof sdp === 'string' ? { type: 'offer', sdp } : sdp;
+    if (!offer || typeof offer.sdp !== 'string' || offer.sdp.length < 20) return;
+
+    const current = relayPcRef.current;
+    if (current && current.__offerSdp === offer.sdp) {
+      // Duplicate of the offer we already answered — resend our answer if it was lost
+      if (current.localDescription && current.signalingState === 'stable') {
+        if (signalingSocket.connected) {
+          signalingSocket.emit('answer', {
+            targetId: current.__fromId || fromId,
+            sdp: current.localDescription,
+            streamId: RELAY_KEY,
+          });
+        }
+        return;
       }
-      if (['failed', 'disconnected'].includes(pc.connectionState)) {
-        try { pc.close(); } catch (_) {}
-        delete peerConns.current[streamId];
-        delete remoteStreams.current[streamId];
-        setActiveFeeds(prev => ({ ...prev, [streamId]: false }));
-        setTimeout(() => connectToCamera(streamId), 3000);
-      }
-    };
+      // Same offer but the old attempt never reached stable — replace it below
+    }
 
-    return pc;
-  }, [safeAttachStream, applyReceiverQuality]);
+    teardownRelay();
+    if (!mountedRef.current) return;
 
-  // ── Handle incoming WebRTC offers ──
-  const handleOffer = useCallback(async ({ fromId, sdp, streamId, deviceId }) => {
-    const key = streamId || deviceId || (streamId === 'pgm-master' ? 'pgm-master' : pgmIdRef.current);
-    if (!key) return;
-
-    cameraSockets.current[key] = fromId;
-    let pc = peerConns.current[key];
-
-    if (!pc || pc === 'pending' || (typeof pc === 'object' && pc.signalingState === 'closed')) {
+    let pc = null;
+    try {
       const iceConfig = await getIceConfig();
+      if (!mountedRef.current) return;
       pc = new RTCPeerConnection(iceConfig);
-      peerConns.current[key] = pc;
+      pc.__offerSdp = offer.sdp;
+      pc.__fromId = fromId;
+      pc.__answeredAt = 0;
+      pc.__discTimer = null;
+      pc.__iceFailTimer = null;
+      relayPcRef.current = pc;
+      relayFromIdRef.current = fromId;
+      relayOfferSdpRef.current = offer.sdp;
+      relayStallCountRef.current = 0;
+      relayLastTimeRef.current = -1;
 
       pc.ontrack = (e) => {
-        const stream = e.streams[0] || remoteStreams.current[key] || new MediaStream();
-        if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
-        remoteStreams.current[key] = stream;
-
-        const videoEl = videoRefs.current[key];
-        if (e.track.kind === 'video') {
-          if (videoEl) safeAttachStream(videoEl, stream, key);
-          e.track.onunmute = () => {
-            const el = videoRefs.current[key];
-            if (el) safeAttachStream(el, stream, key);
-            setActiveFeeds(prev => ({ ...prev, [key]: true }));
-            if (key === pgmIdRef.current || key === 'pgm-master') {
-              setHasLiveFrames(true);
-            }
-          };
-        } else if (videoEl) {
-          safeAttachStream(videoEl, stream, key);
+        if (relayPcRef.current !== pc) return;
+        const track = e.track;
+        if (!track) return;
+        let stream = e.streams && e.streams[0] ? e.streams[0] : null;
+        if (!stream) {
+          stream = relayStreamRef.current || new MediaStream();
+          if (!stream.getTracks().includes(track)) stream.addTrack(track);
+        } else if (!stream.getTracks().includes(track)) {
+          try { stream.addTrack(track); } catch (_) {}
         }
-        setActiveFeeds(prev => ({ ...prev, [key]: true }));
+        relayStreamRef.current = stream;
+        try { track.enabled = true; } catch (_) {}
+        if (track.kind === 'video') {
+          try { track.contentHint = 'motion'; } catch (_) {}
+          track.onunmute = () => {
+            if (relayPcRef.current !== pc) return;
+            attachRelayStream(relayStreamRef.current || stream);
+          };
+          track.onended = () => {
+            if (relayPcRef.current !== pc) return;
+            teardownRelay(pc);
+            scheduleRelayRequest(400);
+          };
+        }
+        attachRelayStream(stream);
       };
 
       pc.onicecandidate = (e) => {
-        if (e.candidate) {
+        if (relayPcRef.current !== pc) return;
+        if (e.candidate && signalingSocket.connected) {
           signalingSocket.emit('ice-candidate', {
-            targetId: fromId,
+            targetId: relayFromIdRef.current || fromId,
             candidate: e.candidate,
-            streamId: key,
-            deviceId: key
+            streamId: RELAY_KEY,
           });
         }
       };
 
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'connected') {
-          applyReceiverQuality(pc);
-        }
-        if (['failed', 'disconnected'].includes(pc.connectionState)) {
-          try { pc.close(); } catch (_) {}
-          delete peerConns.current[key];
-          delete remoteStreams.current[key];
-          setActiveFeeds(prev => ({ ...prev, [key]: false }));
-          setTimeout(() => connectToCamera(key), 3000);
+      pc.onicecandidateerror = (e) => {
+        if (e.errorCode !== 701) {
+          console.warn('[PGM] ICE candidate error:', e.errorCode, e.errorText);
         }
       };
-    }
 
-    try {
-      // Force high bitrate in the incoming SDP
-      const highQualitySdp = { ...sdp, sdp: forceHighBitrateReceiveSDP(sdp.sdp || sdp) };
-      const desc = new RTCSessionDescription(typeof highQualitySdp.sdp === 'string' ? highQualitySdp : sdp);
-      await pc.setRemoteDescription(desc);
+      pc.oniceconnectionstatechange = () => {
+        if (relayPcRef.current !== pc) return;
+        const ice = pc.iceConnectionState;
+        if (ice === 'failed') {
+          console.warn('[PGM] Relay ICE failed — requesting fresh offer');
+          teardownRelay(pc);
+          scheduleRelayRequest(250);
+        } else if (ice === 'disconnected') {
+          if (pc.__iceFailTimer) clearTimeout(pc.__iceFailTimer);
+          pc.__iceFailTimer = setTimeout(() => {
+            if (relayPcRef.current === pc && pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+              teardownRelay(pc);
+              requestRelayOffer(true);
+            }
+          }, 4000);
+        } else if (ice === 'connected' || ice === 'completed') {
+          if (pc.__iceFailTimer) { clearTimeout(pc.__iceFailTimer); pc.__iceFailTimer = null; }
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (relayPcRef.current !== pc) return;
+        const state = pc.connectionState;
+        console.log('[PGM] Connection:', state);
+        if (state === 'connected') {
+          if (pc.__discTimer) { clearTimeout(pc.__discTimer); pc.__discTimer = null; }
+          if (pc.__iceFailTimer) { clearTimeout(pc.__iceFailTimer); pc.__iceFailTimer = null; }
+          applyReceiverQuality(pc);
+          attachRelayStream(relayStreamRef.current);
+        } else if (state === 'failed') {
+          teardownRelay(pc);
+          scheduleRelayRequest(250);
+        } else if (state === 'disconnected') {
+          if (pc.__discTimer) clearTimeout(pc.__discTimer);
+          pc.__discTimer = setTimeout(() => {
+            if (relayPcRef.current === pc && pc.connectionState !== 'connected') {
+              teardownRelay(pc);
+              requestRelayOffer(true);
+            }
+          }, 4000);
+        } else if (state === 'closed') {
+          if (relayPcRef.current === pc) teardownRelay(pc);
+        }
+      };
+
+      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: offer.sdp }));
+      if (relayPcRef.current !== pc) return;
+
+      // Flush ICE candidates that arrived before the remote description was set
+      const queued = iceQueuesRef.current;
+      iceQueuesRef.current = [];
+      for (const candidate of queued) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
+      }
+
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      signalingSocket.emit('answer', { targetId: fromId, sdp: pc.localDescription });
+      if (relayPcRef.current !== pc) return;
 
-      if (iceQueues.current[key]) {
-        iceQueues.current[key].forEach(c => pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}));
-        delete iceQueues.current[key];
+      if (!signalingSocket.connected) {
+        // Signaling dropped mid-handshake — start clean once it reconnects
+        teardownRelay(pc);
+        return;
       }
+      pc.__answeredAt = Date.now();
+      signalingSocket.emit('answer', {
+        targetId: fromId,
+        sdp: pc.localDescription,
+        streamId: RELAY_KEY,
+      });
+      console.log('[PGM] Relay answer sent to Production:', fromId);
+
+      // If ICE never comes up after the answer, ask Production for a fresh session
+      setTimeout(() => {
+        if (relayPcRef.current === pc && pc.connectionState !== 'connected') {
+          console.warn('[PGM] Relay stuck in', pc.connectionState, '— requesting fresh offer');
+          teardownRelay(pc);
+          requestRelayOffer(true);
+        }
+      }, 9000);
     } catch (err) {
-      console.error('[PGM] Offer error:', key, err);
+      console.error('[PGM] Offer handling error:', err);
+      if (pc) teardownRelay(pc);
+      scheduleRelayRequest(800);
     }
-  }, [connectToCamera, safeAttachStream, forceHighBitrateReceiveSDP, applyReceiverQuality]);
+  }, [attachRelayStream, requestRelayOffer, scheduleRelayRequest, teardownRelay]);
+
+  const handleOffer = useCallback((payload) => {
+    const run = offerChainRef.current.catch(() => {}).then(() => processRelayOffer(payload));
+    offerChainRef.current = run;
+    run.catch((err) => console.warn('[PGM] Offer queue error:', err));
+  }, [processRelayOffer]);
 
   // ── RTMP Ultra-Low Latency Player ──
   const startRtmp = useCallback((streamKey) => {
-    if (!mpegts.isSupported()) return;
     if (rtmpPlayers.current[streamKey]) return;
 
     const videoEl = rtmpVideoRefs.current[streamKey];
     if (!videoEl) return;
 
-    const protocol = window.location.protocol;
-    const host = window.location.hostname;
-    const flvPort = window.location.port || (protocol === 'https:' ? '443' : '80');
-    const flvUrl = `${protocol}//${host}:${flvPort}/rtmp-flv/live/${streamKey}.flv`;
+    videoEl.muted = !videoUnlockedRef.current;
+    try { videoEl.playsInline = true; } catch (_) {}
 
-    const player = mpegts.createPlayer({
-      type: 'flv',
-      isLive: true,
-      url: flvUrl,
-      hasAudio: true,
-      hasVideo: true,
-    }, {
-      enableWorker: true,
-      lazyLoad: false,
-      liveBufferLatencyChasing: true,
-      liveBufferLatencyMaxLatency: 0.6,
-      liveBufferLatencyMinRemain: 0.15,
-      autoCleanupSourceBuffer: true,
-    });
-
-    player.attachMediaElement(videoEl);
-    player.load();
-    videoEl.muted = true;
-    player.play().catch(() => {});
-
-    rtmpChasers.current[streamKey] = setInterval(() => {
-      if (videoEl && !videoEl.paused && videoEl.buffered.length > 0) {
-        const delay = videoEl.buffered.end(videoEl.buffered.length - 1) - videoEl.currentTime;
-        if (delay > 1.2) {
-          videoEl.currentTime = videoEl.buffered.end(videoEl.buffered.length - 1) - 0.15;
-          videoEl.playbackRate = 1.0;
-        } else if (delay > 0.45) {
-          videoEl.playbackRate = 1.08;
-        } else if (delay < 0.25) {
-          videoEl.playbackRate = 1.0;
-        }
-      }
-    }, 500);
-
-    rtmpPlayers.current[streamKey] = player;
+    const flvUrl = `${window.location.origin}/rtmp-flv/live/${streamKey}.flv`;
+    const handle = createLowLatencyFlvPlayer(videoEl, flvUrl);
+    if (handle) rtmpPlayers.current[streamKey] = handle;
   }, []);
 
   const stopRtmp = useCallback((streamKey) => {
-    if (rtmpChasers.current[streamKey]) {
-      clearInterval(rtmpChasers.current[streamKey]);
-      delete rtmpChasers.current[streamKey];
-    }
-    const player = rtmpPlayers.current[streamKey];
-    if (player) {
-      try {
-        player.pause();
-        player.unload();
-        player.detachMediaElement();
-        player.destroy();
-      } catch (_) {}
+    const handle = rtmpPlayers.current[streamKey];
+    if (handle) {
+      try { handle.destroy(); } catch (_) {}
       delete rtmpPlayers.current[streamKey];
     }
   }, []);
+
+  // Stop players for RTMP streams that went away
+  useEffect(() => {
+    const liveKeys = new Set(rtmpStreams.map((s) => s.streamKey));
+    Object.keys(rtmpPlayers.current).forEach((key) => {
+      if (!liveKeys.has(key)) stopRtmp(key);
+    });
+  }, [rtmpStreams, stopRtmp]);
 
   // ── Fetch devices and sources ──
   const loadSources = useCallback(async () => {
@@ -344,114 +374,103 @@ export default function ProgramOutput() {
       setDevices(fetchedDevs);
       devicesRef.current = fetchedDevs;
       setRtmpStreams(rtmpRes.streams || []);
-      connectToCamera('pgm-master');
-
-      const currentPgm = pgmIdRef.current;
-      if (currentPgm && currentPgm !== 'pgm-master' && !currentPgm.startsWith('rtmp-')) {
-        connectToCamera(currentPgm);
-      }
     } catch (e) {
       console.error('[PGM] Sources error:', e);
     }
-  }, [connectToCamera]);
+  }, []);
 
   // ── Centralized Program Switching handler ──
-  const handlePgmSwitch = useCallback((newId, transitionType = 'cut') => {
-    if (!newId || newId === 'null') return;
-    const cleanId = String(newId);
+  const handlePgmSwitch = useCallback((newId) => {
+    const cleanId = normalizePgmId(newId);
+    if (!cleanId) return;
     if (cleanId === pgmIdRef.current) return;
-
-    setPreviousPgmId(pgmIdRef.current);
-    setPgmId(cleanId);
     pgmIdRef.current = cleanId;
+    setPgmId(cleanId);
     try { localStorage.setItem('pixel_current_pgm', cleanId); } catch (_) {}
-
-    // Check if the pgm-master relay already has frames (primary path)
-    const pgmMasterVideo = videoRefs.current['pgm-master'];
-    if (pgmMasterVideo && !pgmMasterVideo.paused && pgmMasterVideo.readyState >= 3 && pgmMasterVideo.videoWidth > 0) {
-      setHasLiveFrames(true);
-      setPgmMasterHasFrames(true);
-    } else {
-      // Check if the specific device video element has frames (fallback)
-      const isRtmp = cleanId.startsWith('rtmp-');
-      const newVideo = isRtmp ? rtmpVideoRefs.current[cleanId.replace('rtmp-', '')] : videoRefs.current[cleanId];
-      if (newVideo && !newVideo.paused && newVideo.readyState >= 3) {
-        setHasLiveFrames(true);
-      } else {
-        setHasLiveFrames(false);
-      }
+    // Nudge the relay if it is not up yet (covers late source selection)
+    const pc = relayPcRef.current;
+    if (!pc || pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+      scheduleRelayRequest(150);
     }
-
-    // Connect to camera WebRTC if not RTMP (fallback direct connection)
-    if (!cleanId.startsWith('rtmp-') && cleanId !== 'pgm-master') {
-      connectToCamera(cleanId);
-    }
-  }, [connectToCamera]);
+  }, [scheduleRelayRequest]);
 
   // ── Master Socket & Cross-Tab Broadcast Listeners ──
   useEffect(() => {
+    mountedRef.current = true;
     const urlToken = searchParams.get('token');
     if (urlToken && urlToken !== 'null' && urlToken !== 'undefined') {
-      localStorage.setItem('ag_token', urlToken);
+      try { localStorage.setItem('ag_token', urlToken); } catch (_) {}
     }
 
-    // Signaling Socket
+    // Signaling Socket (pgm-master relay only)
     signalingSocket.connect();
-    signalingSocket.on('offer', handleOffer);
-
-    signalingSocket.on('peer-joined', ({ peerId, roomId }) => {
-      const pc = peerConns.current['pgm-master'];
-      const hasHealthyPc = pc && typeof pc === 'object' && pc.signalingState !== 'closed';
-      if (!hasHealthyPc) {
-        signalingSocket.emit('request-offer', { targetId: peerId, roomId });
-      }
-    });
-
-    signalingSocket.on('ice-candidate', async ({ candidate, streamId, deviceId }) => {
-      const key = streamId || deviceId || Object.keys(peerConns.current).find(k => typeof peerConns.current[k] === 'object');
-      if (key && peerConns.current[key] && typeof peerConns.current[key] === 'object') {
-        const pc = peerConns.current[key];
-        if (pc.remoteDescription) {
-          try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
-        } else {
-          if (!iceQueues.current[key]) iceQueues.current[key] = [];
-          iceQueues.current[key].push(candidate);
-        }
-      }
-    });
 
     const onSigConnect = () => {
-      signalingSocket.emit('join-room', { roomId: 'pgm-master' });
+      console.log('[PGM] Signaling connected:', signalingSocket.id);
+      requestRelayOffer(true);
     };
+    const onSigDisconnect = (reason) => console.warn('[PGM] Signaling disconnected:', reason);
+    const onOffer = (payload) => handleOffer(payload);
+    const onSigIce = async ({ candidate, streamId, deviceId } = {}) => {
+      if (!candidate) return;
+      const key = streamId || deviceId || '';
+      if (key && key !== RELAY_KEY) return;
+      const pc = relayPcRef.current;
+      if (pc && pc.remoteDescription) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
+      } else {
+        iceQueuesRef.current.push(candidate);
+      }
+    };
+    const onPeerJoined = ({ peerId, roomId } = {}) => {
+      if (roomId && roomId !== RELAY_KEY && roomId !== 'pgm-producers') return;
+      const pc = relayPcRef.current;
+      const currentFrom = pc?.__fromId || relayFromIdRef.current;
+      const isNewProducer = Boolean(peerId && currentFrom && peerId !== currentFrom);
+      // A restarted/reloaded Production joins with a new socket id — replace the
+      // old relay immediately instead of waiting for ICE to time out. A live
+      // relay to the same Production stays untouched.
+      if (!pc || pc.connectionState !== 'connected' || isNewProducer) {
+        if (isNewProducer && pc) teardownRelay(pc);
+        requestRelayOffer(true);
+      }
+    };
+
     signalingSocket.on('connect', onSigConnect);
+    signalingSocket.on('disconnect', onSigDisconnect);
+    signalingSocket.on('offer', onOffer);
+    signalingSocket.on('ice-candidate', onSigIce);
+    signalingSocket.on('peer-joined', onPeerJoined);
     if (signalingSocket.connected) onSigConnect();
 
     // Production Socket
     productionSocket.connect();
-    productionSocket.emit('get-tally');
+    const onProdConnect = () => {
+      productionSocket.emit('get-tally');
+    };
+    productionSocket.on('connect', onProdConnect);
+    if (productionSocket.connected) productionSocket.emit('get-tally');
 
     // Tally & Switcher Action Handlers
-    const onTallyUpdate = ({ pgmId: incomingPgm }) => {
-      if (incomingPgm && incomingPgm !== 'null') {
-        handlePgmSwitch(incomingPgm, 'cut');
-      }
+    const onTallyUpdate = ({ pgmId: incomingPgm } = {}) => {
+      const next = normalizePgmId(incomingPgm);
+      if (next) handlePgmSwitch(next);
     };
     productionSocket.on('tally-update', onTallyUpdate);
 
-    const onDeviceTally = ({ deviceId, state }) => {
-      if (state === 'program' && deviceId) {
-        handlePgmSwitch(deviceId, 'cut');
-      }
+    const onDeviceTally = ({ deviceId, state } = {}) => {
+      const next = normalizePgmId(deviceId);
+      if (state === 'program' && next) handlePgmSwitch(next);
     };
     productionSocket.on('device:tally', onDeviceTally);
 
     const onSwitcherAction = (data) => {
       if (data?.action === 'setProgram' && data?.pgmInput) {
-        handlePgmSwitch(data.pgmInput, 'cut');
+        handlePgmSwitch(data.pgmInput);
       } else if (data?.action === 'cut') {
-        if (data?.pgmInput) handlePgmSwitch(data.pgmInput, 'cut');
+        if (data?.pgmInput) handlePgmSwitch(data.pgmInput);
       } else if (data?.action === 'auto') {
-        if (data?.pgmInput) handlePgmSwitch(data.pgmInput, 'auto');
+        if (data?.pgmInput) handlePgmSwitch(data.pgmInput);
       } else if (data?.action === 'fadeToBlack') {
         setFadeToBlack(prev => !prev);
       }
@@ -464,7 +483,7 @@ export default function ProgramOutput() {
     productionSocket.on('switcher:ftb', onSwitcherFtb);
 
     const onAtemTally = (data) => {
-      if (data?.pgmInput) handlePgmSwitch(data.pgmInput, 'cut');
+      if (data?.pgmInput) handlePgmSwitch(data.pgmInput);
       if (data?.fadeToBlack !== undefined) setFadeToBlack(data.fadeToBlack);
     };
     productionSocket.on('atem:tally', onAtemTally);
@@ -474,7 +493,7 @@ export default function ProgramOutput() {
       if (!graphic?.id) return;
       setLiveGraphics(prev => ({ ...prev, [graphic.id]: graphic }));
     };
-    const onGraphicHide = ({ id }) => {
+    const onGraphicHide = ({ id } = {}) => {
       if (!id) return;
       setLiveGraphics(prev => {
         const next = { ...prev };
@@ -549,8 +568,9 @@ export default function ProgramOutput() {
       pgmBc.onmessage = (e) => {
         const d = e.data;
         if (!d) return;
-        if (d.pgmId) handlePgmSwitch(d.pgmId, d.action || 'cut');
+        if (d.pgmId) handlePgmSwitch(d.pgmId);
         if (d.action === 'ftb' || d.action === 'fadeToBlack') setFadeToBlack(Boolean(d.fadeToBlack));
+        if (d.type === 'request_pgm') pgmBc.postMessage({ type: 'pgm_change', pgmId: pgmIdRef.current });
       };
       pgmBc.postMessage({ type: 'request_pgm' });
 
@@ -572,7 +592,7 @@ export default function ProgramOutput() {
     // Storage listener for cross-tab updates
     const onStorage = (e) => {
       if (e.key === 'pixel_current_pgm' && e.newValue && e.newValue !== 'null') {
-        handlePgmSwitch(e.newValue, 'cut');
+        handlePgmSwitch(e.newValue);
       }
     };
     window.addEventListener('storage', onStorage);
@@ -601,6 +621,7 @@ export default function ProgramOutput() {
     }).catch(() => {});
 
     return () => {
+      mountedRef.current = false;
       if (mediaFadeTimeout.current) clearTimeout(mediaFadeTimeout.current);
       clearInterval(pollId);
       if (pgmBc) pgmBc.close();
@@ -608,7 +629,12 @@ export default function ProgramOutput() {
       if (mediaBc) mediaBc.close();
       window.removeEventListener('storage', onStorage);
       signalingSocket.off('connect', onSigConnect);
-      signalingSocket.off('offer');
+      signalingSocket.off('disconnect', onSigDisconnect);
+      signalingSocket.off('offer', onOffer);
+      signalingSocket.off('ice-candidate', onSigIce);
+      signalingSocket.off('peer-joined', onPeerJoined);
+      signalingSocket.disconnect();
+      productionSocket.off('connect', onProdConnect);
       productionSocket.off('tally-update', onTallyUpdate);
       productionSocket.off('device:tally', onDeviceTally);
       productionSocket.off('switcher:action', onSwitcherAction);
@@ -619,17 +645,96 @@ export default function ProgramOutput() {
       productionSocket.off('graphic:hide-all', onGraphicHideAll);
       productionSocket.off('graphic:logo', onGraphicLogo);
       productionSocket.off('overlay-update');
-      productionSocket.off('media:play', onMediaPlay);
-      productionSocket.off('media:stop', onMediaStop);
-      Object.values(peerConns.current).forEach(pc => {
-        if (pc && typeof pc === 'object' && pc.close) pc.close();
-      });
-      peerConns.current = {};
+      productionSocket.off('media:play', handleMediaPlay);
+      productionSocket.off('media:stop', handleMediaStop);
+      productionSocket.disconnect();
+      if (relayRequestTimerRef.current) {
+        clearTimeout(relayRequestTimerRef.current);
+        relayRequestTimerRef.current = null;
+      }
+      teardownRelay();
+      relayStreamRef.current = null;
       Object.values(rtmpChasers.current).forEach(clearInterval);
       rtmpChasers.current = {};
       Object.keys(rtmpPlayers.current).forEach(stopRtmp);
     };
-  }, [handleOffer, loadSources, handlePgmSwitch, stopRtmp]);
+  }, [handleOffer, loadSources, handlePgmSwitch, stopRtmp, requestRelayOffer, teardownRelay]);
+
+  // ── Relay health watchdog ──
+  // 1. keeps the relay <video> playing (backgrounded tabs / blocked autoplay)
+  // 2. re-requests an offer whenever signaling is up but the relay is missing/broken
+  // 3. recovers a connected relay that stopped presenting frames despite a live track
+  useEffect(() => {
+    const tick = () => {
+      if (!mountedRef.current) return;
+      const el = videoRefs.current[RELAY_KEY];
+      const pc = relayPcRef.current;
+      const now = Date.now();
+
+      if (el) {
+        if (el.srcObject == null && relayStreamRef.current) attachRelayStream(relayStreamRef.current);
+        if (el.paused && el.srcObject) el.play().catch(() => {});
+        const t = el.currentTime;
+        if (el.readyState >= 2 && el.videoWidth > 0 && t !== relayLastTimeRef.current) {
+          relayLastTimeRef.current = t;
+          relayLastFrameAtRef.current = now;
+        }
+      }
+
+      if (!signalingSocket.connected) return;
+
+      const state = pc?.connectionState;
+      const usable = pc && (state === 'connected' || state === 'connecting' || state === 'new' ||
+        (state === 'disconnected' && pc.__discTimer));
+      if (!usable) {
+        if (pc) {
+          teardownRelay(pc);
+          requestRelayOffer(true);
+        } else if (relayRequestTimerRef.current == null && now - relayLastRequestAtRef.current > 2500) {
+          requestRelayOffer(true);
+        }
+        return;
+      }
+
+      if (state === 'connected') {
+        let videoTrack = null;
+        try {
+          videoTrack = pc.getReceivers().find((r) => r.track?.kind === 'video')?.track || null;
+        } catch (_) {}
+        const hasLiveTrack = videoTrack && videoTrack.readyState === 'live' && !videoTrack.muted;
+        if (hasLiveTrack) {
+          if (!relayLastFrameAtRef.current) relayLastFrameAtRef.current = now;
+          const since = now - relayLastFrameAtRef.current;
+          if (since > 6000) {
+            relayStallCountRef.current += 1;
+            if (relayStallCountRef.current === 1) {
+              // First line of recovery: reattach the stream/restart playback
+              const s = relayStreamRef.current;
+              if (el && s) {
+                try { el.srcObject = null; } catch (_) {}
+                attachRelayStream(s);
+              }
+              try { el?.play?.()?.catch?.(() => {}); } catch (_) {}
+            } else if (relayStallCountRef.current >= 3) {
+              console.warn('[PGM] Relay video stalled with a live track — requesting a fresh offer');
+              relayStallCountRef.current = 0;
+              relayLastFrameAtRef.current = now;
+              teardownRelay(pc);
+              requestRelayOffer(true);
+            }
+          } else if (since < 2000) {
+            relayStallCountRef.current = 0;
+          }
+        } else {
+          relayStallCountRef.current = 0;
+        }
+      }
+    };
+
+    const id = setInterval(tick, 1000);
+    tick();
+    return () => clearInterval(id);
+  }, [attachRelayStream, requestRelayOffer, teardownRelay]);
 
   // ── RTMP playback trigger ──
   const isRtmpPgm = Boolean(pgmId && String(pgmId).startsWith('rtmp-'));
@@ -643,15 +748,27 @@ export default function ProgramOutput() {
 
   // ── Audio unlocking gesture ──
   const unlockAudioGesture = useCallback(() => {
-    setAudioUnlocked(true);
-    Object.values(videoRefs.current).forEach(el => {
-      if (el) { el.muted = false; el.play().catch(() => {}); }
-    });
-    if (mediaVideoRef.current) { mediaVideoRef.current.muted = false; mediaVideoRef.current.play().catch(() => {}); }
+    videoUnlockedRef.current = true;
+    const root = rootRef.current;
+    if (root) {
+      root.querySelectorAll('video, audio').forEach((el) => {
+        try {
+          el.muted = false;
+          const p = el.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) {}
+      });
+    }
+    const relayEl = videoRefs.current[RELAY_KEY];
+    if (relayEl) {
+      relayEl.muted = false;
+      relayEl.play().catch(() => {});
+    }
   }, []);
 
   return (
     <div
+      ref={rootRef}
       onClick={unlockAudioGesture}
       onKeyDown={(e) => {
         if (e.key === 'f' || e.key === 'F') {
@@ -676,22 +793,20 @@ export default function ProgramOutput() {
     >
       {/* ── 1. WEBRTC PGM-MASTER VIDEO (Primary feed from Production page relay) ── */}
       <video
-        ref={el => { if (el) videoRefs.current['pgm-master'] = el; }}
+        ref={el => {
+          if (el) videoRefs.current['pgm-master'] = el;
+          else delete videoRefs.current['pgm-master'];
+        }}
         autoPlay
         playsInline
-        onPlaying={(e) => {
-          if (e.target.videoWidth > 0) {
-            setPgmMasterHasFrames(true);
-            setHasLiveFrames(true);
-            setActiveFeeds(prev => ({ ...prev, 'pgm-master': true }));
-          }
+        onLoadedMetadata={(e) => {
+          try { e.target.play().catch(() => {}); } catch (_) {}
         }}
-        onWaiting={() => { setPgmMasterHasFrames(false); }}
-        onLoadedData={(e) => {
-          if (e.target.videoWidth > 0) {
-            setPgmMasterHasFrames(true);
-            setHasLiveFrames(true);
-          }
+        onStalled={(e) => {
+          try { e.target.play().catch(() => {}); } catch (_) {}
+        }}
+        onError={(e) => {
+          try { e.target.play().catch(() => {}); } catch (_) {}
         }}
         style={{
           position: 'absolute',
@@ -701,55 +816,26 @@ export default function ProgramOutput() {
           objectFit: 'contain',
           background: 'transparent',
           zIndex: 20,
-          opacity: (pgmMasterHasFrames && !isRtmpPgm) ? 1 : 0,
+          opacity: isRtmpPgm ? 0 : 1,
           pointerEvents: 'none',
           transition: 'opacity 0.15s ease',
         }}
       />
 
-      {/* ── 2. WEBRTC DEVICE STREAMS (Fallback — only visible when pgm-master has no frames) ── */}
-      {devices.map(d => {
-        const isCurrent = String(d.id) === String(pgmId);
-        const showDirectFeed = isCurrent && !pgmMasterHasFrames && hasLiveFrames;
-        return (
-          <video
-            key={`cam-${d.id}`}
-            ref={el => { if (el) videoRefs.current[d.id] = el; }}
-            autoPlay
-            playsInline
-            onPlaying={(e) => {
-              if (e.target.videoWidth > 0 && isCurrent && !pgmMasterHasFrames) {
-                setHasLiveFrames(true);
-              }
-            }}
-            onWaiting={() => { if (isCurrent && !pgmMasterHasFrames) setHasLiveFrames(false); }}
-            style={{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: 'contain',
-              background: 'transparent',
-              opacity: showDirectFeed ? 1 : 0,
-              zIndex: 19,
-              pointerEvents: 'none',
-              transition: 'opacity 0.15s ease',
-            }}
-          />
-        );
-      })}
-
-      {/* ── 3. RTMP STREAMS ── */}
+      {/* ── 2. RTMP STREAMS ── */}
       {rtmpStreams.map(s => {
         const isCurrent = isRtmpPgm && currentRtmpKey === s.streamKey;
         return (
           <video
             key={s.streamKey}
-            ref={el => { if (el) rtmpVideoRefs.current[s.streamKey] = el; }}
+            ref={el => {
+              if (el) rtmpVideoRefs.current[s.streamKey] = el;
+              else delete rtmpVideoRefs.current[s.streamKey];
+            }}
             autoPlay
             playsInline
             onPlaying={(e) => {
-              if (e.target.videoWidth > 0 && isCurrent) setHasLiveFrames(true);
+              if (isCurrent && e.target.paused) e.target.play().catch(() => {});
             }}
             style={{
               position: 'absolute',
@@ -758,7 +844,7 @@ export default function ProgramOutput() {
               height: '100%',
               objectFit: 'contain',
               background: 'transparent',
-              opacity: (isCurrent && hasLiveFrames) ? 1 : 0,
+              opacity: isCurrent ? 1 : 0,
               zIndex: 18,
               pointerEvents: 'none',
               transition: 'opacity 0.15s ease',

@@ -8,13 +8,12 @@ echo.
 echo [1/3] Stopping Cloudflare Tunnel...
 taskkill /F /IM cloudflared.exe >nul 2>&1
 
-echo [2/3] Stopping Node Servers...
+echo [2/3] Stopping Vite and Node Servers...
 taskkill /F /IM node.exe >nul 2>&1
 
-echo [3/3] Forcibly clearing network ports (4000, 8009, 1935)...
-powershell -Command "Get-NetTCPConnection -LocalPort 4000,8009,1935 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+echo [3/3] Clearing ports 3001, 5173, 8009, 1935...
+powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 3001,5173,8009,1935 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
 echo.
-echo All background processes and servers have been successfully stopped.
-echo You can safely close this window.
+echo All event processes and servers have been stopped.
 pause

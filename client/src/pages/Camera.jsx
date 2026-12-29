@@ -1,9 +1,83 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
-import { getIceConfig, ICE_SERVERS } from '../webrtc';
+import {
+  getIceConfig,
+  getTargetBitrateBps,
+  preferVideoCodec,
+  forceSdpBandwidth,
+  applyVideoSenderQuality,
+  applyReceiverQuality,
+  attachStreamToVideo,
+  closePeer,
+  stopMediaStream,
+} from '../webrtc';
 
 const URL = import.meta.env.VITE_API_URL || '';
+
+const resMap = {
+  '480p': { width: 854, height: 480 },
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 },
+  '2160p': { width: 3840, height: 2160 },
+};
+
+// Per-resolution/FPS sender bitrate ceilings live in webrtc.js (getTargetBitrateBps)
+// so 1080p/4K/60fps stay crisp without choking Wi-Fi/4G/TURN or spiking latency.
+
+const SOCKET_OPTS = {
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 500,
+  reconnectionDelayMax: 5000,
+  randomizationFactor: 0.5,
+  timeout: 20000,
+};
+
+const brandInfo = {
+  dji: { name: 'DJI Pocket 3', icon: '🎬', color: '#00c3ff' },
+  gopro: { name: 'GoPro', icon: '📹', color: '#00bceb' },
+  capture_card: { name: 'Capture Card', icon: '🔌', color: '#a855f7' },
+};
+
+function detectCameraBrand(label) {
+  const l = String(label || '').toLowerCase();
+  if (!l) return null;
+  if (l.includes('dji') || l.includes('uvc camera') || l.includes('pocket')) return 'dji';
+  if (l.includes('gopro')) return 'gopro';
+  if (l.includes('cam link') || l.includes('capture') || l.includes('elgato') || l.includes('avermedia') || l.includes('magewell')) return 'capture_card';
+  return null;
+}
+
+function findSenderByKind(pc, kind) {
+  if (!pc || typeof pc.getSenders !== 'function') return null;
+  try {
+    return pc.getSenders().find((s) => (s.track?.kind || s.__kind) === kind) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Tune the outgoing video encoder for smooth, low-latency broadcast video:
+ * - contentHint='motion' (live camera feed, NOT static screenshare text)
+ * - degradationPreference='balanced' (protects 30/60fps under congestion)
+ * - realistic bitrate ceiling matching selected resolution & frame rate
+ */
+function applyVideoEncoderParams(sender, opts = {}) {
+  if (!sender) return;
+  applyVideoSenderQuality(sender, {
+    maxBitrate: opts.maxBitrate || getTargetBitrateBps(opts.resolution, opts.fps),
+    maxFramerate: opts.fps && opts.fps >= 15 && opts.fps <= 120 ? opts.fps : null,
+    degradationPreference: 'balanced',
+    contentHint: 'motion',
+  });
+}
+
+function forceTargetBitrateSDP(sdp, resolution, fps) {
+  const kbps = Math.round(getTargetBitrateBps(resolution, fps) / 1000);
+  return forceSdpBandwidth(sdp, kbps);
+}
 
 export default function Camera() {
   const [params] = useSearchParams();
@@ -24,7 +98,7 @@ export default function Camera() {
   const [tally, setTally] = useState('off');
   const [detectedBrand, setDetectedBrand] = useState(null); // 'dji' | 'gopro' | 'capture_card' | null
   const [showSetupGuide, setShowSetupGuide] = useState(false);
-  
+
   // Settings States
   const [showSettings, setShowSettings] = useState(false);
   const [frameRate, setFrameRate] = useState(30);
@@ -33,7 +107,7 @@ export default function Camera() {
   const [orientation, setOrientation] = useState('landscape');
   const [stabilization, setStabilization] = useState('auto');
   const [blur, setBlur] = useState(false);
-  
+
   // Fullscreen & Zoom
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showGrid, setShowGrid] = useState(false);
@@ -82,63 +156,97 @@ export default function Camera() {
   const peersRef = useRef(new Map()); // peerId -> RTCPeerConnection
   const iceQueuesRef = useRef(new Map()); // peerId -> RTCIceCandidateInit[]
 
-  const resMap = {
-    '480p': { width: 854, height: 480 },
-    '720p': { width: 1280, height: 720 },
-    '1080p': { width: 1920, height: 1080 },
-    '2160p': { width: 3840, height: 2160 },
+  // Reliability internals
+  const mountedRef = useRef(true);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const startSeqRef = useRef(0);
+  const pendingPeersRef = useRef(new Set()); // viewers waiting for camera/media
+  const offerInFlightRef = useRef(new Map()); // peerId -> timestamp
+  const lastOfferSentRef = useRef(new Map()); // peerId -> timestamp
+  const remoteAudioTracksRef = useRef(new Map()); // peerId -> audio track (talkback)
+  const handlePeerJoinedRef = useRef(null);
+  const restartTimerRef = useRef(null);
+  const selectedCameraRef = useRef(selectedCameraId);
+  selectedCameraRef.current = selectedCameraId;
+  const mutedRef = useRef(isMuted);
+  mutedRef.current = isMuted;
+
+  // Latest capture settings, readable from stable callbacks without stale closures
+  const settingsRef = useRef(null);
+  const settingsKey = `${resolution}|${frameRate}|${selectedCameraId}|${facingMode}|${stabilization}|${blur}|${gyroSteady}|${canvasProcessing}`;
+  const settingsKeyRef = useRef(settingsKey);
+  settingsKeyRef.current = settingsKey;
+  const lastAppliedSettingsKeyRef = useRef('');
+  settingsRef.current = {
+    resolution,
+    frameRate,
+    stabilization,
+    blur,
+    selectedCameraId,
+    facingMode,
+    gyroSteady,
+    canvasProcessing,
+    zoom,
   };
 
-  // Detect external camera brand from device label
-  const detectCameraBrand = (label) => {
-    const l = label.toLowerCase();
-    if (l.includes('dji') || l.includes('uvc camera') || l.includes('pocket')) return 'dji';
-    if (l.includes('gopro')) return 'gopro';
-    if (l.includes('cam link') || l.includes('capture') || l.includes('elgato') || l.includes('avermedia') || l.includes('magewell')) return 'capture_card';
-    return null;
-  };
+  // ── Enumerate cameras (with auto-detect for external cameras) ──
+  const refreshCameras = useCallback(async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoDevs = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+      setCameras(videoDevs);
+      const selected = selectedCameraRef.current;
+      const labeled = videoDevs.filter((d) => d.label);
+      const selectedDev = selected ? videoDevs.find((d) => d.deviceId === selected) : null;
+      const externalCam = labeled.find((d) => detectCameraBrand(d.label));
 
-  const brandInfo = {
-    dji: { name: 'DJI Pocket 3', icon: '🎬', color: '#00c3ff' },
-    gopro: { name: 'GoPro', icon: '📹', color: '#00bceb' },
-    capture_card: { name: 'Capture Card', icon: '🔌', color: '#a855f7' },
-  };
+      if (selectedDev && detectCameraBrand(selectedDev.label)) {
+        setDetectedBrand(detectCameraBrand(selectedDev.label));
+      } else if (externalCam) {
+        setDetectedBrand(detectCameraBrand(externalCam.label));
+      } else if (labeled.length > 0) {
+        setDetectedBrand(null);
+      }
 
-  // Enumerate cameras
-  useEffect(() => {
-    const getCams = async () => {
-      try {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const videoDevs = devices.filter(d => d.kind === 'videoinput');
-        setCameras(videoDevs);
+      // If the selected camera disappeared, fall back to auto selection
+      if (selected && videoDevs.length > 0 && !selectedDev) {
+        selectedCameraRef.current = '';
+        setSelectedCameraId('');
+      }
 
-        // Auto-detect external cameras (DJI, GoPro, Capture Card)
-        const externalCam = videoDevs.find(d => detectCameraBrand(d.label));
+      if (!selected && labeled.length > 0) {
         if (externalCam) {
-          const brand = detectCameraBrand(externalCam.label);
-          setDetectedBrand(brand);
-          // Auto-select the external camera if nothing is selected yet
-          if (!selectedCameraId) {
-            setSelectedCameraId(externalCam.deviceId);
-          }
-        } else if (videoDevs.length > 0 && !selectedCameraId) {
-          setDetectedBrand(null);
-          const back = videoDevs.find(d => d.label.toLowerCase().includes('back') || d.label.toLowerCase().includes('environment'));
-          setSelectedCameraId(back ? back.deviceId : videoDevs[0].deviceId);
+          selectedCameraRef.current = externalCam.deviceId;
+          setSelectedCameraId(externalCam.deviceId);
+        } else {
+          const back = labeled.find((d) => /back|environment|rear/i.test(d.label));
+          const pick = (back || labeled[0]).deviceId;
+          selectedCameraRef.current = pick;
+          setSelectedCameraId(pick);
         }
-      } catch (e) { console.error('Enumerate error', e); }
-    };
-    getCams();
-    navigator.mediaDevices.addEventListener('devicechange', getCams);
-    return () => navigator.mediaDevices.removeEventListener('devicechange', getCams);
+      }
+    } catch (e) {
+      console.warn('[Camera] Enumerate error:', e);
+    }
   }, []);
+
+  useEffect(() => {
+    refreshCameras();
+    const md = navigator.mediaDevices;
+    if (md?.addEventListener) md.addEventListener('devicechange', refreshCameras);
+    return () => {
+      if (md?.removeEventListener) md.removeEventListener('devicechange', refreshCameras);
+    };
+  }, [refreshCameras]);
 
   // Handle Orientation
   const handleOrientation = async (val) => {
     setOrientation(val);
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-         await document.documentElement.requestFullscreen();
+        await document.documentElement.requestFullscreen();
       }
       if (screen.orientation && screen.orientation.lock) {
         await screen.orientation.lock(val);
@@ -176,12 +284,12 @@ export default function Camera() {
 
     const handleOrientationEvent = (e) => {
       if (e.beta === null || e.gamma === null) return;
-      
+
       let pitch = e.beta;
       let yaw = e.gamma;
-      
+
       const angle = window.screen?.orientation?.angle || 0;
-      if (angle === 90) { pitch = -e.gamma; yaw = e.beta; } 
+      if (angle === 90) { pitch = -e.gamma; yaw = e.beta; }
       else if (angle === -90 || angle === 270) { pitch = e.gamma; yaw = -e.beta; }
       else if (angle === 180) { pitch = -e.beta; yaw = -e.gamma; }
 
@@ -200,7 +308,7 @@ export default function Camera() {
 
       // 30 px per degree is an estimate at 1x. Scales up heavily when zoomed in!
       const ppx = 30 * zoom;
-      
+
       gyroOffset.current.y = shakePitch * ppx;
       gyroOffset.current.x = shakeYaw * ppx;
     };
@@ -209,248 +317,413 @@ export default function Camera() {
     return () => window.removeEventListener('deviceorientation', handleOrientationEvent);
   }, [gyroSteady, zoom]);
 
-  // ── Start camera ──
-  const startCamera = async () => {
-    const oldRawStream = rawStreamRef.current;
-    const oldStream = streamRef.current;
-    if (renderLoopRef.current) cancelAnimationFrame(renderLoopRef.current);
+  // ── Start camera (serialized, quality-preserving, fallback-friendly) ──
+  const startCamera = useCallback(async () => {
+    const seq = ++startSeqRef.current;
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      console.error('[Camera] getUserMedia is not available (HTTPS is required on mobile).');
+      if (seq === startSeqRef.current && !streamRef.current) setStatus('camera-error');
+      return null;
+    }
 
     try {
-      const r = resMap[resolution] || resMap['1080p'];
-      
+      const s = settingsRef.current;
+      const r = resMap[s.resolution] || resMap['1080p'];
+      const fps = s.frameRate || 30;
+
       const videoConstraints = {
         width: { ideal: r.width },
         height: { ideal: r.height },
-        frameRate: { ideal: frameRate }
+        frameRate: { ideal: fps, max: fps },
       };
-
-      if (stabilization !== 'off') {
-        videoConstraints.videoStabilizationMode = { ideal: gyroSteady ? 'cinematic' : stabilization };
+      if (s.selectedCameraId) videoConstraints.deviceId = { ideal: s.selectedCameraId };
+      else if (s.facingMode) videoConstraints.facingMode = { ideal: s.facingMode };
+      if (s.stabilization && s.stabilization !== 'off') {
+        videoConstraints.videoStabilizationMode = { ideal: s.gyroSteady ? 'cinematic' : s.stabilization };
       }
-      
-      if (blur) {
-        videoConstraints.backgroundBlur = true;
+      if (s.blur) videoConstraints.backgroundBlur = true;
+
+      const audioConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+      const getUM = (constraints) => navigator.mediaDevices.getUserMedia(constraints);
+
+      // Acquire the new stream BEFORE stopping the old one so a failed
+      // settings change never kills an already-working feed.
+      let rawStream = null;
+      try {
+        rawStream = await getUM({ video: videoConstraints, audio: audioConstraints });
+      } catch (err1) {
+        // Retry with lighter constraints / video-only (missing mic, unsupported
+        // stabilization/blur modes, or a stale camera id).
+        const lightVideo = {
+          width: { ideal: r.width },
+          height: { ideal: r.height },
+          frameRate: { ideal: fps, max: fps },
+        };
+        if (s.selectedCameraId) lightVideo.deviceId = { ideal: s.selectedCameraId };
+        else if (s.facingMode) lightVideo.facingMode = { ideal: s.facingMode };
+        try {
+          rawStream = await getUM({ video: lightVideo, audio: false });
+        } catch (err2) {
+          try {
+            rawStream = await getUM({ video: true, audio: false });
+          } catch (err3) {
+            console.error('[Camera] getUserMedia failed:', err1?.name, err1?.message, '| retry:', err2?.name, err2?.message);
+            throw err1 || err2 || err3;
+          }
+        }
       }
 
-      if (selectedCameraId) {
-        videoConstraints.deviceId = { exact: selectedCameraId };
-      } else {
-        videoConstraints.facingMode = facingMode;
+      // A newer startCamera() call superseded this one while we waited
+      if (seq !== startSeqRef.current) {
+        stopMediaStream(rawStream);
+        return null;
       }
 
-      const rawStream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-
-      // Stop old tracks now that new stream is safely acquired
-      if (oldRawStream) oldRawStream.getTracks().forEach(t => t.stop());
-      if (oldStream && oldStream !== oldRawStream) oldStream.getTracks().forEach(t => t.stop());
+      // Stop old tracks only after the replacement is in hand
+      const oldRaw = rawStreamRef.current;
+      const oldFinal = streamRef.current;
+      if (oldRaw) stopMediaStream(oldRaw);
+      if (oldFinal && oldFinal !== oldRaw) stopMediaStream(oldFinal);
 
       rawStreamRef.current = rawStream;
-      rawTrackRef.current = rawStream.getVideoTracks()[0];
-
-      if (rawTrackRef.current && rawTrackRef.current.contentHint !== undefined) {
-        rawTrackRef.current.contentHint = 'detail';
+      const rawTrack = rawStream.getVideoTracks()[0] || null;
+      rawTrackRef.current = rawTrack;
+      if (!rawTrack) {
+        stopMediaStream(rawStream);
+        rawStreamRef.current = null;
+        if (seq === startSeqRef.current && !streamRef.current) setStatus('camera-error');
+        return null;
       }
+      try { rawTrack.contentHint = 'motion'; } catch (_) {}
 
       // Check zoom capabilities on raw hardware track
-      const caps = rawTrackRef.current ? rawTrackRef.current.getCapabilities() : {};
-      if (caps.zoom) {
-        setZoomRange({ min: caps.zoom.min || 1, max: caps.zoom.max || 5, step: 0.01 }); // Smooth step
+      const caps = typeof rawTrack.getCapabilities === 'function' ? rawTrack.getCapabilities() : {};
+      if (caps.zoom && typeof caps.zoom.max === 'number') {
+        setZoomRange({ min: caps.zoom.min || 1, max: caps.zoom.max || 1, step: 0.01 });
       } else {
         setZoomRange({ min: 1, max: 1, step: 0.01 });
       }
 
       // Detect Pro Control capabilities
       const detectedCaps = {};
-      const settings = rawTrackRef.current ? rawTrackRef.current.getSettings() : {};
+      const rawSettings = typeof rawTrack.getSettings === 'function' ? rawTrack.getSettings() : {};
       const proProps = ['iso', 'exposureCompensation', 'focusDistance', 'colorTemperature', 'exposureTime', 'brightness'];
-      proProps.forEach(prop => {
+      proProps.forEach((prop) => {
         if (caps[prop] && typeof caps[prop].min === 'number') {
           detectedCaps[prop] = { min: caps[prop].min, max: caps[prop].max, step: caps[prop].step || 1 };
         }
       });
       if (Object.keys(detectedCaps).length > 0) {
         setProCaps(detectedCaps);
-        // Initialize proValues from current settings
         const initVals = {};
-        proProps.forEach(prop => {
-          initVals[prop] = settings[prop] ?? detectedCaps[prop]?.min ?? null;
+        proProps.forEach((prop) => {
+          initVals[prop] = rawSettings[prop] ?? detectedCaps[prop]?.min ?? null;
         });
-        setProValues(prev => ({ ...prev, ...initVals }));
-        // Initialize modes
+        setProValues((prev) => ({ ...prev, ...initVals }));
         setProModes({
-          exposureMode: settings.exposureMode || 'continuous',
-          focusMode: settings.focusMode || 'continuous',
-          whiteBalanceMode: settings.whiteBalanceMode || 'continuous',
+          exposureMode: rawSettings.exposureMode || 'continuous',
+          focusMode: rawSettings.focusMode || 'continuous',
+          whiteBalanceMode: rawSettings.whiteBalanceMode || 'continuous',
         });
       } else {
         setProCaps(null);
       }
 
+      // Hardware zoom (if previously zoomed)
+      if (s.zoom > 1 && caps.zoom) {
+        try { await rawTrack.applyConstraints({ advanced: [{ zoom: s.zoom }] }); } catch (_) {}
+      }
+
+      const maxBitrate = getTargetBitrateBps(s.resolution, fps);
       let finalStream = rawStream;
 
-      if (gyroSteady || canvasProcessing) {
-        if (!rawVideoRef.current) {
-          rawVideoRef.current = document.createElement('video');
-          rawVideoRef.current.autoplay = true;
-          rawVideoRef.current.playsInline = true;
-          rawVideoRef.current.muted = true;
-        }
-        rawVideoRef.current.srcObject = rawStream;
-        await rawVideoRef.current.play().catch(e=>console.log(e));
-
-        if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
-        const canvas = canvasRef.current;
-        canvas.width = r.width;
-        canvas.height = r.height;
-        const ctx = canvas.getContext('2d');
-
-        const render = () => {
-          if (rawVideoRef.current.readyState >= 2) {
-             // Apply software filters via CSS filter string
-             const sf = softFiltersRef.current;
-             ctx.filter = `brightness(${sf.brightness}) contrast(${sf.contrast}) saturate(${sf.saturate})`;
-
-             ctx.fillStyle = '#000';
-             ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-             if (gyroSteady) {
-               // Scale up by 20% to create a moving margin for gyro
-               const scale = 1.2;
-               const w = canvas.width * scale;
-               const h = canvas.height * scale;
-               const ccx = canvas.width / 2;
-               const ccy = canvas.height / 2;
-               const marginX = canvas.width * ((scale - 1) / 2);
-               const marginY = canvas.height * ((scale - 1) / 2);
-               let offX = Math.max(-marginX, Math.min(marginX, gyroOffset.current.x));
-               let offY = Math.max(-marginY, Math.min(marginY, gyroOffset.current.y));
-               ctx.drawImage(rawVideoRef.current, ccx - w/2 - offX, ccy - h/2 - offY, w, h);
-             } else {
-               ctx.drawImage(rawVideoRef.current, 0, 0, canvas.width, canvas.height);
-             }
-
-             // Apply warmth/color temperature overlay
-             if (sf.warmth !== 0) {
-               ctx.filter = 'none';
-               ctx.globalCompositeOperation = 'soft-light';
-               const alpha = Math.abs(sf.warmth) * 0.45;
-               ctx.fillStyle = sf.warmth > 0 ? `rgba(255, 147, 41, ${alpha})` : `rgba(70, 130, 240, ${alpha})`;
-               ctx.fillRect(0, 0, canvas.width, canvas.height);
-               ctx.globalCompositeOperation = 'source-over';
-             }
-
-             ctx.filter = 'none';
+      // Canvas pipeline only when software processing is actually active.
+      // Canvas uses the camera's native frame size (no upscaling) to preserve quality.
+      const useCanvas = Boolean(s.gyroSteady || s.canvasProcessing);
+      if (useCanvas) {
+        const canvas = canvasRef.current || document.createElement('canvas');
+        canvasRef.current = canvas;
+        const canvasSupported = canvas && typeof canvas.captureStream === 'function';
+        if (canvasSupported) {
+          if (!rawVideoRef.current) {
+            rawVideoRef.current = document.createElement('video');
+            rawVideoRef.current.autoplay = true;
+            rawVideoRef.current.playsInline = true;
+            rawVideoRef.current.muted = true;
           }
-          renderLoopRef.current = requestAnimationFrame(render);
-        };
-        renderLoopRef.current = requestAnimationFrame(render);
+          rawVideoRef.current.srcObject = rawStream;
+          try { await rawVideoRef.current.play(); } catch (_) {}
 
-        const canvasStream = canvas.captureStream(frameRate);
-        const rawAudio = rawStream.getAudioTracks()[0];
-        if (rawAudio) canvasStream.addTrack(rawAudio);
-        
-        finalStream = canvasStream;
+          const cw = rawSettings.width || r.width;
+          const ch = rawSettings.height || r.height;
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+
+          const render = () => {
+            if (!mountedRef.current || !renderLoopRef.current) return;
+            const rv = rawVideoRef.current;
+            if (rv && rv.readyState >= 2 && ctx) {
+              const sf = softFiltersRef.current;
+              const hasFilter = sf.brightness !== 1 || sf.contrast !== 1 || sf.saturate !== 1;
+              ctx.filter = hasFilter ? `brightness(${sf.brightness}) contrast(${sf.contrast}) saturate(${sf.saturate})` : 'none';
+              if (s.gyroSteady) {
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                // Scale up by 20% to create a moving margin for gyro
+                const scale = 1.2;
+                const w = canvas.width * scale;
+                const h = canvas.height * scale;
+                const ccx = canvas.width / 2;
+                const ccy = canvas.height / 2;
+                const marginX = canvas.width * ((scale - 1) / 2);
+                const marginY = canvas.height * ((scale - 1) / 2);
+                const offX = Math.max(-marginX, Math.min(marginX, gyroOffset.current.x));
+                const offY = Math.max(-marginY, Math.min(marginY, gyroOffset.current.y));
+                ctx.drawImage(rv, ccx - w / 2 - offX, ccy - h / 2 - offY, w, h);
+              } else {
+                ctx.drawImage(rv, 0, 0, canvas.width, canvas.height);
+              }
+
+              if (sf.warmth !== 0) {
+                ctx.filter = 'none';
+                ctx.globalCompositeOperation = 'soft-light';
+                const alpha = Math.abs(sf.warmth) * 0.45;
+                ctx.fillStyle = sf.warmth > 0 ? `rgba(255, 147, 41, ${alpha})` : `rgba(70, 130, 240, ${alpha})`;
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.globalCompositeOperation = 'source-over';
+              }
+              if (hasFilter) ctx.filter = 'none';
+            }
+            // Drive processing only when a new video frame arrives (avoids redundant 4K draws on 120Hz screens)
+            if (rv && typeof rv.requestVideoFrameCallback === 'function') {
+              renderLoopRef.current = { type: 'rvfc', id: rv.requestVideoFrameCallback(render), el: rv };
+            } else {
+              renderLoopRef.current = { type: 'raf', id: requestAnimationFrame(render) };
+            }
+          };
+          const cancelRenderLoop = (handle) => {
+            if (!handle) return;
+            if (typeof handle === 'number') {
+              cancelAnimationFrame(handle);
+            } else if (handle.type === 'rvfc' && handle.el?.cancelVideoFrameCallback) {
+              try { handle.el.cancelVideoFrameCallback(handle.id); } catch (_) {}
+            } else if (handle.type === 'raf') {
+              cancelAnimationFrame(handle.id);
+            }
+          };
+          cancelRenderLoop(renderLoopRef.current);
+          renderLoopRef.current = { type: 'active', id: 0 };
+          render();
+
+          const canvasStream = canvas.captureStream(fps);
+          const canvasTrack = canvasStream.getVideoTracks()[0];
+          if (canvasTrack) {
+            try { canvasTrack.contentHint = 'motion'; } catch (_) {}
+            const rawAudio = rawStream.getAudioTracks()[0] || null;
+            if (rawAudio) canvasStream.addTrack(rawAudio);
+            finalStream = canvasStream;
+          } else {
+            cancelRenderLoop(renderLoopRef.current);
+            renderLoopRef.current = null;
+          }
+        }
+      } else if (renderLoopRef.current) {
+        if (typeof renderLoopRef.current === 'number') cancelAnimationFrame(renderLoopRef.current);
+        else if (renderLoopRef.current.type === 'rvfc' && renderLoopRef.current.el?.cancelVideoFrameCallback) {
+          try { renderLoopRef.current.el.cancelVideoFrameCallback(renderLoopRef.current.id); } catch (_) {}
+        } else if (renderLoopRef.current.type === 'raf') {
+          cancelAnimationFrame(renderLoopRef.current.id);
+        }
+        renderLoopRef.current = null;
+        if (rawVideoRef.current) {
+          try { rawVideoRef.current.pause(); } catch (_) {}
+        }
       }
+
+      // Respect the mute toggle across camera restarts
+      finalStream.getTracks().forEach((t) => {
+        try {
+          if (t.kind === 'audio') t.enabled = !mutedRef.current;
+          else t.enabled = true;
+        } catch (_) {}
+      });
 
       streamRef.current = finalStream;
-      trackRef.current = finalStream.getVideoTracks()[0]; // Video track sent to WebRTC
-      
+      trackRef.current = finalStream.getVideoTracks()[0] || null;
+
       if (videoRef.current) {
-        videoRef.current.srcObject = finalStream;
-        videoRef.current.play().catch(e => console.log('[Camera] local video play:', e));
+        attachStreamToVideo(videoRef.current, finalStream, { muted: true });
       }
 
-      // Re-apply zoom to hardware track if zooming was active
-      if (zoom > 1 && rawTrackRef.current) {
-        try { await rawTrackRef.current.applyConstraints({ advanced: [{ zoom }] }); } catch(e){}
+      // Refresh camera list now that permission is granted (labels/ids are final)
+      refreshCameras();
+
+      // Swap tracks on every open viewer connection without renegotiation
+      const liveVideo = finalStream.getVideoTracks().find((t) => t.readyState === 'live') || finalStream.getVideoTracks()[0] || null;
+      const liveAudio = finalStream.getAudioTracks().find((t) => t.readyState === 'live') || null;
+      for (const [, pc] of peersRef.current) {
+        if (!pc || typeof pc !== 'object' || pc.connectionState === 'closed') continue;
+        const videoSender = findSenderByKind(pc, 'video');
+        if (videoSender && liveVideo) {
+          try {
+            await videoSender.replaceTrack(liveVideo);
+            applyVideoEncoderParams(videoSender, { fps, maxBitrate });
+          } catch (err) {
+            console.warn('[Camera] sender.replaceTrack(video) failed:', err?.message || err);
+          }
+        }
+        const audioSender = findSenderByKind(pc, 'audio');
+        if (audioSender) {
+          try { await audioSender.replaceTrack(liveAudio); } catch (_) {}
+        }
       }
 
-      // Replace tracks on all existing peer connections AND reapply quality params
-      peersRef.current.forEach((pc) => {
-        const senders = pc.getSenders();
-        finalStream.getTracks().forEach(async track => {
-          let sender = senders.find(s => s.track?.kind === track.kind);
-          if (!sender) {
-            const tc = pc.getTransceivers?.().find(t =>
-              (t.sender?.track?.kind === track.kind) ||
-              (t.receiver?.track?.kind === track.kind)
-            );
-            if (tc) sender = tc.sender;
-          }
-          if (sender) {
-            try {
-              await sender.replaceTrack(track);
-              if (track.kind === 'video') applyVideoEncoderParams(sender);
-            } catch (err) {
-              console.warn('[Camera] sender.replaceTrack error:', err);
-            }
-          }
-        });
-      });
+      lastAppliedSettingsKeyRef.current = settingsKeyRef.current;
+
+      if (!mountedRef.current) return finalStream;
+
+      // Flush viewers that requested a feed while the camera was still warming up
+      if (pendingPeersRef.current.size > 0) {
+        const queued = [...pendingPeersRef.current];
+        pendingPeersRef.current.clear();
+        queued.forEach((peerId) => handlePeerJoinedRef.current?.({ peerId }));
+      }
 
       return finalStream;
     } catch (err) {
-      console.error('Camera error:', err);
-      setStatus('camera-error');
+      console.error('[Camera] startCamera error:', err);
+      if (seq === startSeqRef.current) {
+        const current = streamRef.current;
+        const stillLive = current && current.getVideoTracks().some((t) => t.readyState === 'live');
+        // Don't kill an existing healthy feed because a settings change failed
+        if (!stillLive) setStatus('camera-error');
+      }
       return null;
     }
-  };
+  }, [refreshCameras]);
 
-  // ── WebRTC Quality Tuning ──
+  // Restart camera when capture settings change (debounced + serialized)
+  useEffect(() => {
+    if (statusRef.current !== 'live' || lastAppliedSettingsKeyRef.current === settingsKey) {
+      return undefined;
+    }
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    restartTimerRef.current = setTimeout(() => {
+      restartTimerRef.current = null;
+      if (mountedRef.current && statusRef.current === 'live') startCamera();
+    }, 120);
+    return () => {
+      if (restartTimerRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+    };
+  }, [settingsKey, startCamera, status]);
 
-  // Apply high-quality encoder params to a video sender
-  const applyVideoEncoderParams = (sender) => {
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings) params.encodings = [{}];
-      params.encodings[0].maxBitrate = 15_000_000;      // 15 Mbps for broadcast quality
-      params.encodings[0].scaleResolutionDownBy = 1.0;   // Never downscale resolution
-      params.encodings[0].networkPriority = 'high';
-      params.encodings[0].priority = 'high';
-      // Maintain full resolution always — drop framerate before resolution
-      params.degradationPreference = 'maintain-resolution';
-      sender.setParameters(params).catch(() => {});
-    } catch (e) { /* browser may not support all params */ }
-  };
+  // ── Viewer / WebRTC peer management ──
+  const updateViewerState = useCallback(() => {
+    const count = peersRef.current.size;
+    setViewers(count);
+    setStreaming(count > 0);
+  }, []);
 
-  // Embed bandwidth hint in SDP (kbps)
-  const forceHighBitrateSDP = (sdp) => {
-    // Remove any existing bandwidth limits first
-    let cleaned = sdp.replace(/b=AS:.*\r\n/g, '');
-    const lines = cleaned.split('\r\n');
-    const idx = lines.findIndex(l => l.startsWith('m=video'));
-    if (idx > -1) lines.splice(idx + 1, 0, 'b=AS:15000');
-    return lines.join('\r\n');
-  };
+  const cleanupPeer = useCallback((peerId, pc) => {
+    const current = peersRef.current.get(peerId);
+    if (current !== pc) return;
+    peersRef.current.delete(peerId);
+    closePeer(pc);
+    iceQueuesRef.current.delete(peerId);
+    const audioTrack = remoteAudioTracksRef.current.get(peerId);
+    if (audioTrack) {
+      remoteAudioTracksRef.current.delete(peerId);
+      try {
+        const audioStream = audioRef.current?.srcObject;
+        if (audioStream && typeof audioStream.removeTrack === 'function') {
+          audioStream.removeTrack(audioTrack);
+          if (audioStream.getTracks().length === 0 && audioRef.current) audioRef.current.srcObject = null;
+        }
+      } catch (_) {}
+    }
+    updateViewerState();
+  }, [updateViewerState]);
 
   const createPeerConnection = useCallback(async (peerId) => {
+    const existing = peersRef.current.get(peerId);
+    if (existing) {
+      peersRef.current.delete(peerId);
+      closePeer(existing);
+      iceQueuesRef.current.delete(peerId);
+      const oldTrack = remoteAudioTracksRef.current.get(peerId);
+      if (oldTrack) {
+        remoteAudioTracksRef.current.delete(peerId);
+        try { audioRef.current?.srcObject?.removeTrack?.(oldTrack); } catch (_) {}
+      }
+    }
+
+    const sourceStream = streamRef.current;
+    const videoTrack = sourceStream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+    if (!sourceStream || !videoTrack) return null;
+
     const iceConfig = await getIceConfig();
+    // Bail if another setup replaced our intent while awaiting ICE config
+    if (streamRef.current !== sourceStream) {
+      const stillLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
+      if (!stillLive) return null;
+    }
+
     const pc = new RTCPeerConnection(iceConfig);
     peersRef.current.set(peerId, pc);
-    
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => {
-        const sender = pc.addTrack(track, streamRef.current);
-        if (track.kind === 'video') applyVideoEncoderParams(sender);
+
+    const audioTrack = sourceStream.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const activeVideo = streamRef.current?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+    const activeAudio = streamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+
+    if (activeVideo) {
+      const sender = pc.addTrack(activeVideo, streamRef.current);
+      sender.__kind = 'video';
+      preferVideoCodec(pc, 'sender');
+      applyVideoEncoderParams(sender, {
+        resolution: settingsRef.current.resolution,
+        fps: settingsRef.current.frameRate,
+        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
       });
+    } else {
+      closePeer(pc);
+      peersRef.current.delete(peerId);
+      return null;
+    }
+    if (activeAudio) {
+      const audioSender = pc.addTrack(activeAudio, streamRef.current);
+      audioSender.__kind = 'audio';
+    } else {
+      // Still offer a receive-only audio m-line so Production talkback can reach us
+      try { pc.addTransceiver('audio', { direction: 'recvonly' }); } catch (_) {}
     }
 
     pc.ontrack = (e) => {
+      if (peersRef.current.get(peerId) !== pc) return;
       if (e.track.kind === 'audio') {
-        console.log('[Camera] Received Talkback audio track');
+        // Talkback audio from Production — collect into our own stream so
+        // playback doesn't depend on the remote SDP msid.
+        remoteAudioTracksRef.current.set(peerId, e.track);
+        try { e.track.enabled = true; } catch (_) {}
+        let talkbackStream = audioRef.current?.srcObject;
+        if (!talkbackStream || typeof talkbackStream.addTrack !== 'function') {
+          talkbackStream = new MediaStream();
+          if (audioRef.current) audioRef.current.srcObject = talkbackStream;
+        }
+        if (!talkbackStream.getTracks().includes(e.track)) talkbackStream.addTrack(e.track);
         if (audioRef.current) {
-          audioRef.current.srcObject = e.streams[0];
-          audioRef.current.play().catch(err => console.warn('Talkback playback failed:', err));
+          audioRef.current.muted = false;
+          audioRef.current.play().catch((err) => console.warn('[Camera] Talkback playback failed:', err?.message || err));
         }
       }
     };
 
     pc.onicecandidate = (e) => {
-      if (e.candidate && sigSocketRef.current) {
-        console.log('[Camera] ICE candidate:', e.candidate.type, e.candidate.protocol, e.candidate.address);
+      if (e.candidate && sigSocketRef.current?.connected) {
         sigSocketRef.current.emit('ice-candidate', {
           targetId: peerId,
           candidate: e.candidate,
@@ -460,111 +733,186 @@ export default function Camera() {
     };
 
     pc.onicecandidateerror = (e) => {
-      console.warn('[Camera] ICE candidate error:', e.errorCode, e.errorText, e.url);
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      console.log('[Camera] ICE state:', pc.iceConnectionState);
+      // 701 is a benign STUN host-resolution error on some networks
+      if (e.errorCode !== 701) {
+        console.warn('[Camera] ICE candidate error:', e.errorCode, e.errorText, e.url);
+      }
     };
 
     pc.onconnectionstatechange = () => {
-      console.log('[Camera] Connection state:', pc.connectionState);
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
-        pc.close();
-        peersRef.current.delete(peerId);
-        setViewers(peersRef.current.size);
+      if (peersRef.current.get(peerId) !== pc) return;
+      const state = pc.connectionState;
+      console.log('[Camera] Connection state:', peerId, state);
+      if (state === 'connected') {
+        if (pc.__disconnectTimer) { clearTimeout(pc.__disconnectTimer); pc.__disconnectTimer = null; }
+        applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
+          resolution: settingsRef.current.resolution,
+          fps: settingsRef.current.frameRate,
+          maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+        });
+        applyReceiverQuality(pc);
+      } else if (state === 'failed') {
+        cleanupPeer(peerId, pc);
+      } else if (state === 'disconnected') {
+        if (pc.__disconnectTimer) clearTimeout(pc.__disconnectTimer);
+        pc.__disconnectTimer = setTimeout(() => {
+          if (peersRef.current.get(peerId) === pc && pc.connectionState !== 'connected') {
+            cleanupPeer(peerId, pc);
+          }
+        }, 5000);
+      } else if (state === 'closed') {
+        if (peersRef.current.get(peerId) === pc) cleanupPeer(peerId, pc);
       }
     };
 
     return pc;
-  }, []);
+  }, [cleanupPeer]);
 
-  // When a production viewer joins our room, send them an offer
-  const handlePeerJoined = useCallback(async ({ peerId }) => {
-    console.log('[Camera] Production viewer joined:', peerId);
-    const pc = await createPeerConnection(peerId);
-    const offer = await pc.createOffer();
-    offer.sdp = forceHighBitrateSDP(offer.sdp);
-    await pc.setLocalDescription(offer);
-    sigSocketRef.current.emit('offer', {
-      targetId: peerId,
-      sdp: pc.localDescription,
-      streamId: deviceIdRef.current,
-    });
-    setViewers(peersRef.current.size);
-    setStreaming(true);
-  }, [createPeerConnection]);
+  // When a production viewer joins our room, send them a fresh offer
+  const handlePeerJoined = useCallback(async ({ peerId } = {}) => {
+    if (!peerId) return;
+    if (!sigSocketRef.current?.connected) return;
+
+    const now = Date.now();
+    if (offerInFlightRef.current.has(peerId)) return;
+    // Collapse duplicate triggers (peer-joined + room-peers + need-offer storms)
+    if (now - (lastOfferSentRef.current.get(peerId) || 0) < 1200) return;
+
+    const currentStream = streamRef.current;
+    const hasLiveVideo = currentStream && currentStream.getVideoTracks().some((t) => t.readyState === 'live');
+    if (!hasLiveVideo) {
+      pendingPeersRef.current.add(peerId);
+      return;
+    }
+
+    pendingPeersRef.current.delete(peerId);
+    offerInFlightRef.current.set(peerId, now);
+    let pc = null;
+    try {
+      pc = await createPeerConnection(peerId);
+      if (!pc) {
+        pendingPeersRef.current.add(peerId);
+        return;
+      }
+      const offer = await pc.createOffer();
+      offer.sdp = forceTargetBitrateSDP(offer.sdp, settingsRef.current.resolution, settingsRef.current.frameRate);
+      await pc.setLocalDescription(offer);
+      if (peersRef.current.get(peerId) !== pc) return;
+      if (!sigSocketRef.current?.connected) {
+        // Signaling is down; keep the viewer pending and we'll retry when it returns
+        pendingPeersRef.current.add(peerId);
+        cleanupPeer(peerId, pc);
+        return;
+      }
+      sigSocketRef.current.emit('offer', {
+        targetId: peerId,
+        sdp: pc.localDescription,
+        streamId: deviceIdRef.current,
+      });
+      lastOfferSentRef.current.set(peerId, Date.now());
+      applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
+        resolution: settingsRef.current.resolution,
+        fps: settingsRef.current.frameRate,
+        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+      });
+      updateViewerState();
+    } catch (err) {
+      console.warn('[Camera] Failed to send offer to', peerId, err);
+      if (pc) cleanupPeer(peerId, pc);
+      pendingPeersRef.current.delete(peerId);
+    } finally {
+      offerInFlightRef.current.delete(peerId);
+    }
+  }, [createPeerConnection, cleanupPeer, updateViewerState]);
+  handlePeerJoinedRef.current = handlePeerJoined;
 
   // Handle answer from production viewer
-  const handleAnswer = useCallback(async ({ fromId, sdp }) => {
+  const handleAnswer = useCallback(async ({ fromId, sdp } = {}) => {
+    if (!fromId || !sdp) return;
     const pc = peersRef.current.get(fromId);
-    if (pc && pc.signalingState !== 'stable') {
+    if (!pc || pc.signalingState !== 'have-local-offer' || pc.__answering) return;
+    pc.__answering = true;
+    try {
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
       const queue = iceQueuesRef.current.get(fromId);
-      if (queue) {
-        queue.forEach(c => pc.addIceCandidate(new RTCIceCandidate(c)).catch(()=>{}));
+      if (queue && queue.length > 0) {
         iceQueuesRef.current.delete(fromId);
+        for (const c of queue) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
+        }
       }
+      applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
+        resolution: settingsRef.current.resolution,
+        fps: settingsRef.current.frameRate,
+        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+      });
+      applyReceiverQuality(pc);
+    } catch (err) {
+      console.warn('[Camera] Failed to apply answer from', fromId, err?.message || err);
+      // Bad/corrupt answer — drop this peer connection so Production's retry
+      // (request-offer → need-offer) negotiates a clean one.
+      cleanupPeer(fromId, pc);
+    } finally {
+      pc.__answering = false;
     }
-  }, []);
+  }, [cleanupPeer]);
 
   // Handle ICE candidate from production viewer
-  const handleIceCandidate = useCallback(async ({ fromId, candidate }) => {
+  const handleIceCandidate = useCallback(async ({ fromId, candidate } = {}) => {
+    if (!fromId || !candidate) return;
     const pc = peersRef.current.get(fromId);
-    if (pc) {
-      if (pc.remoteDescription) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (e) { /* ignore */ }
-      } else {
-        if (!iceQueuesRef.current.has(fromId)) iceQueuesRef.current.set(fromId, []);
-        iceQueuesRef.current.get(fromId).push(candidate);
-      }
+    if (!pc) return;
+    if (pc.remoteDescription) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
+    } else {
+      if (!iceQueuesRef.current.has(fromId)) iceQueuesRef.current.set(fromId, []);
+      iceQueuesRef.current.get(fromId).push(candidate);
     }
   }, []);
 
-  // When production viewer leaves
-  const handlePeerLeft = useCallback(({ peerId }) => {
-    const pc = peersRef.current.get(peerId);
-    if (pc) { pc.close(); peersRef.current.delete(peerId); }
+  // When production viewer leaves / signaling disconnects
+  const handlePeerLeft = useCallback(({ peerId } = {}) => {
+    if (!peerId) return;
+    pendingPeersRef.current.delete(peerId);
+    lastOfferSentRef.current.delete(peerId);
+    offerInFlightRef.current.delete(peerId);
     iceQueuesRef.current.delete(peerId);
-    setViewers(peersRef.current.size);
-    if (peersRef.current.size === 0) setStreaming(false);
-  }, []);
+    const pc = peersRef.current.get(peerId);
+    if (pc) cleanupPeer(peerId, pc);
+  }, [cleanupPeer]);
 
   // ── Flip camera ──
   const flipCamera = async () => {
     const next = facingMode === 'environment' ? 'user' : 'environment';
     setFacingMode(next);
+    selectedCameraRef.current = '';
     setSelectedCameraId(''); // clear specific lens when flipping to front
   };
-
-  // Restart camera when settings change
-  useEffect(() => {
-    if (status === 'live') {
-      startCamera();
-    }
-  }, [resolution, frameRate, selectedCameraId, facingMode, stabilization, blur, gyroSteady, canvasProcessing]);
 
   // ── Toggle torch ──
   const toggleTorch = async () => {
     const targetTrack = rawTrackRef.current || trackRef.current;
     if (!targetTrack) return;
     try {
-      const caps = targetTrack.getCapabilities();
+      const caps = typeof targetTrack.getCapabilities === 'function' ? targetTrack.getCapabilities() : {};
       if (caps.torch) {
-        setIsTorch(t => {
-          targetTrack.applyConstraints({ advanced: [{ torch: !t }] }).catch(()=>{});
-          return !t;
-        });
+        const next = !isTorch;
+        await targetTrack.applyConstraints({ advanced: [{ torch: next }] });
+        setIsTorch(next);
       }
     } catch (e) { console.error('Torch error:', e); }
   };
 
   // ── Toggle mute ──
   const toggleMute = () => {
-    const targetStream = rawStreamRef.current || streamRef.current;
-    if (!targetStream) return;
-    targetStream.getAudioTracks().forEach(t => { t.enabled = !t.enabled; });
-    setIsMuted(m => !m);
+    const next = !isMuted;
+    mutedRef.current = next;
+    setIsMuted(next);
+    const streams = [rawStreamRef.current, streamRef.current];
+    streams.forEach((stream) => {
+      if (!stream) return;
+      stream.getAudioTracks().forEach((t) => { t.enabled = !next; });
+    });
   };
 
   // ── Zoom Handler (Smoothed & Throttled) ──
@@ -575,7 +923,7 @@ export default function Camera() {
     const targetTrack = rawTrackRef.current || trackRef.current;
     if (targetTrack) {
       const now = Date.now();
-      
+
       // Throttle hardware API calls to max 20 times per second (every 50ms)
       if (now - lastZoomTimeRef.current > 50) {
         lastZoomTimeRef.current = now;
@@ -601,7 +949,7 @@ export default function Camera() {
     if (!targetTrack) return;
 
     // Update local state immediately for smooth slider
-    setProValues(prev => ({ ...prev, [setting]: value }));
+    setProValues((prev) => ({ ...prev, [setting]: value }));
 
     try {
       // When user drags a manual slider, switch the corresponding mode to manual
@@ -609,19 +957,19 @@ export default function Camera() {
       if (setting === 'iso' || setting === 'exposureCompensation' || setting === 'exposureTime') {
         if (proModes.exposureMode !== 'manual') {
           modeUpdates.exposureMode = 'manual';
-          setProModes(prev => ({ ...prev, exposureMode: 'manual' }));
+          setProModes((prev) => ({ ...prev, exposureMode: 'manual' }));
         }
       }
       if (setting === 'focusDistance') {
         if (proModes.focusMode !== 'manual') {
           modeUpdates.focusMode = 'manual';
-          setProModes(prev => ({ ...prev, focusMode: 'manual' }));
+          setProModes((prev) => ({ ...prev, focusMode: 'manual' }));
         }
       }
       if (setting === 'colorTemperature') {
         if (proModes.whiteBalanceMode !== 'manual') {
           modeUpdates.whiteBalanceMode = 'manual';
-          setProModes(prev => ({ ...prev, whiteBalanceMode: 'manual' }));
+          setProModes((prev) => ({ ...prev, whiteBalanceMode: 'manual' }));
         }
       }
 
@@ -637,7 +985,7 @@ export default function Camera() {
     if (!targetTrack) return;
     try {
       await targetTrack.applyConstraints({ advanced: [{ [mode]: 'continuous' }] });
-      setProModes(prev => ({ ...prev, [mode]: 'continuous' }));
+      setProModes((prev) => ({ ...prev, [mode]: 'continuous' }));
     } catch (err) {
       console.warn('Pro auto reset error:', mode, err);
     }
@@ -646,7 +994,7 @@ export default function Camera() {
   // ── Software Filter Handler (Canvas-based) ──
   const handleSoftControl = (key, value) => {
     softFiltersRef.current = { ...softFiltersRef.current, [key]: value };
-    setSoftDisplay(prev => ({ ...prev, [key]: value }));
+    setSoftDisplay((prev) => ({ ...prev, [key]: value }));
     // Activate canvas pipeline on first software adjustment
     if (!canvasProcessing) {
       setCanvasProcessing(true);
@@ -677,15 +1025,15 @@ export default function Camera() {
 
   // ── Remote Commands Listener ──
   useEffect(() => {
+    if (!deviceId) return undefined;
     const devSock = deviceSocketRef.current;
-    if (!devSock) return;
+    if (!devSock) return undefined;
 
-    const cmdHandler = ({ cmd, payload, deviceId: targetDeviceId }) => {
+    const cmdHandler = ({ cmd, payload, deviceId: targetDeviceId } = {}) => {
       if (targetDeviceId && targetDeviceId !== deviceIdRef.current) return;
       console.log('[Camera] Remote command:', cmd, payload);
       if (cmd === 'flip') {
-        setFacingMode(f => f === 'environment' ? 'user' : 'environment');
-        setSelectedCameraId('');
+        flipCamera();
       } else if (cmd === 'torch') {
         toggleTorch();
       } else if (cmd === 'mute') {
@@ -706,146 +1054,196 @@ export default function Camera() {
     return () => devSock.off('camera-cmd', cmdHandler);
   }, [deviceId, zoomRange]);
 
-
   // ── Battery & Network info & Mobile setup ──
   useEffect(() => {
     // Block mobile pull-to-refresh
     document.body.style.overscrollBehaviorY = 'none';
 
+    let batteryObj = null;
+    const onBattery = () => { if (batteryObj) setBattery(Math.round(batteryObj.level * 100)); };
     if ('getBattery' in navigator) {
-      navigator.getBattery().then(b => {
-        setBattery(Math.round(b.level * 100));
-        b.addEventListener('levelchange', () => setBattery(Math.round(b.level * 100)));
-      });
+      navigator.getBattery().then((b) => {
+        batteryObj = b;
+        onBattery();
+        b.addEventListener?.('levelchange', onBattery);
+      }).catch(() => {});
     }
     const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const onConn = () => {
+      if (!conn) return;
+      setSignal(conn.downlink ? Math.min(100, Math.round(conn.downlink * 10)) : -1);
+    };
     if (conn) {
-      const update = () => setSignal(conn.downlink ? Math.min(100, Math.round(conn.downlink * 10)) : -1);
-      update();
-      conn.addEventListener('change', update);
+      onConn();
+      conn.addEventListener?.('change', onConn);
     }
 
-    return () => { document.body.style.overscrollBehaviorY = 'auto'; };
+    return () => {
+      document.body.style.overscrollBehaviorY = 'auto';
+      try { batteryObj?.removeEventListener?.('levelchange', onBattery); } catch (_) {}
+      try { conn?.removeEventListener?.('change', onConn); } catch (_) {}
+    };
   }, []);
 
-  // ── Connect to server ──
+  // ── Connect to server (device + signaling sockets with auto-recovery) ──
   useEffect(() => {
-    if (!token) { setStatus('no-token'); return; }
+    if (!token) { setStatus('no-token'); return undefined; }
 
-    // 1. Device socket — for pairing & heartbeat
-    const devSock = io(`${URL}/devices`, { transports: ['websocket', 'polling'] });
+    mountedRef.current = true;
+    const devSock = io(`${URL}/devices`, SOCKET_OPTS);
+    const sigSock = io(`${URL}/signaling`, SOCKET_OPTS);
     deviceSocketRef.current = devSock;
-
-    // 2. Signaling socket — for WebRTC
-    const sigSock = io(`${URL}/signaling`, { transports: ['websocket', 'polling'] });
     sigSocketRef.current = sigSock;
 
-    devSock.on('connect', () => {
-      setStatus('registering');
+    const joinCameraRoom = () => {
+      const did = deviceIdRef.current;
+      if (!did || !sigSock.connected) return;
+      sigSock.emit('join-room', { roomId: `camera-${did}` });
+    };
+
+    const onDevConnect = () => {
+      if (!deviceIdRef.current) setStatus((s) => (s === 'live' ? s : 'registering'));
       devSock.emit('device:register', { pairing_token: token });
-    });
+    };
+    devSock.on('connect', onDevConnect);
+    devSock.on('connect_error', (err) => console.warn('[Camera] Device socket error:', err?.message));
 
-    devSock.on('device:registered', async ({ device_id, device_name }) => {
-      setDeviceId(device_id);
+    const onRegistered = async ({ device_id, device_name } = {}) => {
+      if (!device_id) return;
+      const isNewDevice = deviceIdRef.current !== device_id;
       deviceIdRef.current = device_id;
-      setDeviceName(device_name);
+      setDeviceId(device_id);
+      setDeviceName(device_name || '');
       setStatus('live');
-      timerRef.current = setInterval(() => setElapsed(s => s + 1), 1000);
+      statusRef.current = 'live';
 
-      // Start camera
-      await startCamera();
+      // Join the camera signaling room as soon as the device id exists — not
+      // after getUserMedia resolves. A permission prompt or superseded start
+      // must never hide us from Production's pending offer/retry requests.
+      // Viewers that arrive while capture is still warming up are parked in
+      // pendingPeersRef and flushed by startCamera once media is live.
+      joinCameraRoom();
 
-      // Join signaling room with device ID so production can find us
-      sigSock.emit('join-room', { roomId: `camera-${device_id}` });
-      console.log(`[Camera] Joined signaling room: camera-${device_id}`);
-    });
+      if (!timerRef.current) {
+        setElapsed(0);
+        timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000);
+      }
 
-    devSock.on('device:error', ({ message }) => {
+      refreshCameras();
+
+      const current = streamRef.current;
+      const hasLiveVideo = current && current.getVideoTracks().some((t) => t.readyState === 'live');
+      if (!hasLiveVideo || isNewDevice || lastAppliedSettingsKeyRef.current !== settingsKeyRef.current) {
+        // Mark settings as applied for this start attempt so the settings-change
+        // effect doesn't supersede the initial registration start.
+        lastAppliedSettingsKeyRef.current = settingsKeyRef.current;
+        await startCamera();
+      }
+      if (!mountedRef.current || deviceIdRef.current !== device_id) return;
+
+      // Flush any viewers that joined while we were registering/warming up
+      if (pendingPeersRef.current.size > 0) {
+        const queued = [...pendingPeersRef.current];
+        pendingPeersRef.current.clear();
+        queued.forEach((peerId) => handlePeerJoined({ peerId }));
+      }
+    };
+    devSock.on('device:registered', onRegistered);
+
+    devSock.on('device:error', ({ message } = {}) => {
       setStatus('error');
-      console.error('Device error:', message);
+      console.error('[Camera] Device error:', message);
     });
 
-    devSock.on('tally-update', ({ pgmId, pvwId }) => {
-      if (pgmId === deviceIdRef.current) setTally('pgm');
-      else if (pvwId === deviceIdRef.current) setTally('pvw');
+    devSock.on('tally-update', ({ pgmId, pvwId } = {}) => {
+      if (pgmId && pgmId === deviceIdRef.current) setTally('pgm');
+      else if (pvwId && pvwId === deviceIdRef.current) setTally('pvw');
       else setTally('off');
     });
 
-    devSock.on('disconnect', () => setStatus('disconnected'));
+    devSock.on('disconnect', (reason) => {
+      console.warn('[Camera] Device socket disconnected:', reason);
+      if (statusRef.current === 'live') setStatus('reconnecting');
+    });
 
     // Signaling events
     const onSigConnect = () => {
-      if (deviceIdRef.current) {
-        sigSock.emit('join-room', { roomId: `camera-${deviceIdRef.current}` });
-        console.log(`[Camera] Signaling connected and joined room: camera-${deviceIdRef.current}`);
-      }
+      console.log('[Camera] Signaling connected, joining room:', deviceIdRef.current);
+      joinCameraRoom();
     };
-    sigSock.on('connect', onSigConnect);
-    if (sigSock.connected) onSigConnect();
+    const onSigPeerJoined = ({ peerId } = {}) => { if (peerId) handlePeerJoined({ peerId }); };
+    const onSigNeedOffer = ({ fromId } = {}) => { if (fromId) handlePeerJoined({ peerId: fromId }); };
+    const onSigRoomPeers = ({ peers } = {}) => {
+      if (Array.isArray(peers)) peers.forEach((peerId) => handlePeerJoined({ peerId }));
+    };
+    const onSigDisconnect = (reason) => console.warn('[Camera] Signaling disconnected, reconnecting:', reason);
 
-    sigSock.on('peer-joined', handlePeerJoined);
-    sigSock.on('need-offer', ({ fromId }) => {
-      if (fromId) {
-        console.log('[Camera] need-offer received from:', fromId);
-        handlePeerJoined({ peerId: fromId });
-      }
-    });
-    sigSock.on('room-peers', ({ peers }) => {
-      if (Array.isArray(peers)) {
-        console.log('[Camera] room-peers received:', peers);
-        peers.forEach(peerId => handlePeerJoined({ peerId }));
-      }
-    });
+    sigSock.on('connect', onSigConnect);
+    sigSock.on('peer-joined', onSigPeerJoined);
+    sigSock.on('need-offer', onSigNeedOffer);
+    sigSock.on('room-peers', onSigRoomPeers);
     sigSock.on('answer', handleAnswer);
     sigSock.on('ice-candidate', handleIceCandidate);
     sigSock.on('peer-left', handlePeerLeft);
+    sigSock.on('disconnect', onSigDisconnect);
+    sigSock.on('connect_error', (err) => console.warn('[Camera] Signaling socket error:', err?.message));
 
     return () => {
+      mountedRef.current = false;
+      startSeqRef.current += 1; // cancel any in-flight camera acquisition
+      if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
+      devSock.removeAllListeners();
+      sigSock.removeAllListeners();
       devSock.disconnect();
       sigSock.disconnect();
-      if (heartbeatRef.current) clearInterval(heartbeatRef.current);
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
-      peersRef.current.forEach(pc => pc.close());
+      deviceSocketRef.current = null;
+      sigSocketRef.current = null;
+      if (heartbeatRef.current) { clearInterval(heartbeatRef.current); heartbeatRef.current = null; }
+      if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+      if (renderLoopRef.current) {
+        if (typeof renderLoopRef.current === 'number') cancelAnimationFrame(renderLoopRef.current);
+        else if (renderLoopRef.current.type === 'rvfc' && renderLoopRef.current.el?.cancelVideoFrameCallback) {
+          try { renderLoopRef.current.el.cancelVideoFrameCallback(renderLoopRef.current.id); } catch (_) {}
+        } else if (renderLoopRef.current.type === 'raf') {
+          cancelAnimationFrame(renderLoopRef.current.id);
+        }
+        renderLoopRef.current = null;
+      }
+      peersRef.current.forEach((pc) => { try { closePeer(pc); } catch (_) {} });
       peersRef.current.clear();
+      iceQueuesRef.current.clear();
+      pendingPeersRef.current.clear();
+      offerInFlightRef.current.clear();
+      lastOfferSentRef.current.clear();
+      remoteAudioTracksRef.current.clear();
+      stopMediaStream(rawStreamRef.current);
+      if (streamRef.current && streamRef.current !== rawStreamRef.current) stopMediaStream(streamRef.current);
+      rawStreamRef.current = null;
+      streamRef.current = null;
+      rawTrackRef.current = null;
+      trackRef.current = null;
+      if (rawVideoRef.current) {
+        try { rawVideoRef.current.pause(); rawVideoRef.current.srcObject = null; } catch (_) {}
+      }
+      if (audioRef.current) audioRef.current.srcObject = null;
     };
-  }, [token]);
-
-  // Re-attach signaling handlers when deviceId changes
-  useEffect(() => {
-    const sigSock = sigSocketRef.current;
-    if (!sigSock || !deviceId) return;
-    sigSock.off('peer-joined');
-    sigSock.off('need-offer');
-    sigSock.off('room-peers');
-    sigSock.off('answer');
-    sigSock.off('ice-candidate');
-    sigSock.off('peer-left');
-    sigSock.on('peer-joined', handlePeerJoined);
-    sigSock.on('need-offer', ({ fromId }) => {
-      if (fromId) handlePeerJoined({ peerId: fromId });
-    });
-    sigSock.on('room-peers', ({ peers }) => {
-      if (Array.isArray(peers)) peers.forEach(peerId => handlePeerJoined({ peerId }));
-    });
-    sigSock.on('answer', handleAnswer);
-    sigSock.on('ice-candidate', handleIceCandidate);
-    sigSock.on('peer-left', handlePeerLeft);
-    if (sigSock.connected) {
-      sigSock.emit('join-room', { roomId: `camera-${deviceId}` });
-    }
-  }, [deviceId, handlePeerJoined, handleAnswer, handleIceCandidate, handlePeerLeft]);
+  }, [token, startCamera, handlePeerJoined, handleAnswer, handleIceCandidate, handlePeerLeft, refreshCameras]);
 
   // ── Heartbeat every 5s ──
   useEffect(() => {
-    if (status !== 'live' || !deviceSocketRef.current) return;
+    if (status !== 'live') return undefined;
     const send = () => {
-      const track = trackRef.current;
-      const settings = track ? track.getSettings() : {};
-      deviceSocketRef.current.emit('device:heartbeat', {
+      const sock = deviceSocketRef.current;
+      if (!sock || !sock.connected) return;
+      const rawSettings = typeof rawTrackRef.current?.getSettings === 'function' ? rawTrackRef.current.getSettings() : {};
+      const outSettings = typeof trackRef.current?.getSettings === 'function' ? trackRef.current.getSettings() : {};
+      const w = rawSettings.width || outSettings.width;
+      const h = rawSettings.height || outSettings.height;
+      const fpsVal = rawSettings.frameRate || outSettings.frameRate || 0;
+      sock.emit('device:heartbeat', {
         battery, signal, temperature: -1,
-        resolution: settings.width && settings.height ? `${settings.width}x${settings.height}` : '',
-        fps: settings.frameRate ? Math.round(settings.frameRate) : 0,
+        resolution: w && h ? `${w}x${h}` : '',
+        fps: fpsVal ? Math.round(fpsVal) : 0,
         bitrate: 0,
         network_type: (navigator.connection?.effectiveType || '').toUpperCase(),
         ip_address: '',
@@ -853,7 +1251,9 @@ export default function Camera() {
     };
     send();
     heartbeatRef.current = setInterval(send, 5000);
-    return () => clearInterval(heartbeatRef.current);
+    return () => {
+      if (heartbeatRef.current) { clearInterval(heartbeatRef.current); heartbeatRef.current = null; }
+    };
   }, [status, battery, signal]);
 
   const fmtTime = (s) => {
@@ -883,7 +1283,23 @@ export default function Camera() {
     <div style={styles.errorPage}>
       <div style={styles.errorIcon}>📷</div>
       <h2 style={styles.errorTitle}>Camera Access Denied</h2>
-      <p style={styles.errorText}>Please allow camera and microphone permissions, then refresh.</p>
+      <p style={styles.errorText}>
+        {window.isSecureContext
+          ? 'Please allow camera and microphone permissions, then retry.'
+          : 'Camera access needs HTTPS on phones. Open the secure tunnel link from the QR code.'}
+      </p>
+      <button
+        type="button"
+        onClick={() => {
+          setStatus('live');
+          statusRef.current = 'live';
+          lastAppliedSettingsKeyRef.current = '';
+          startCamera();
+        }}
+        style={{ marginTop: 18, padding: '12px 22px', borderRadius: 12, border: '1px solid rgba(59,130,246,.6)', background: 'rgba(59,130,246,.2)', color: '#93c5fd', fontWeight: 700, fontSize: '.9rem', cursor: 'pointer' }}
+      >
+        Retry camera
+      </button>
     </div>
   );
 

@@ -20,7 +20,7 @@ function getLocalIPs() {
 router.get('/status', (_req, res) => {
   const enabled = process.env.ENABLE_RTMP === 'true';
   const rtmpPort = process.env.RTMP_PORT || '1935';
-  const httpPort = process.env.RTMP_HTTP_PORT || '8000';
+  const httpPort = process.env.RTMP_HTTP_PORT || '8009';
   const localIPs = getLocalIPs();
 
   res.json({

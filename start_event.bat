@@ -32,21 +32,37 @@ taskkill /F /IM node.exe >nul 2>&1
 taskkill /F /IM cloudflared.exe >nul 2>&1
 echo.
 
-:: 4. Start Loyadham Server in a separate window
-echo [*] Starting Loyadham Server on Port 4000...
-start "Loyadham Server" cmd.exe /c ""%ROOT%_run_server.bat""
+:: 4. Start Loyadham backend and rebuilt Vite dashboard
+echo [*] Starting Loyadham backend on Port 3001...
+start "Loyadham Backend" cmd.exe /k ""%ROOT%_run_server.bat""
 
-:: Wait for the server to bind port 4000
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$deadline=(Get-Date).AddSeconds(30); do { try { $response=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4000/health' -TimeoutSec 2; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Seconds 1 } while ((Get-Date) -lt $deadline); exit 1"
+:: Wait for the backend API to become ready
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$deadline=(Get-Date).AddSeconds(30); do { try { $response=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:3001/health' -TimeoutSec 2; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Seconds 1 } while ((Get-Date) -lt $deadline); exit 1"
 if %ERRORLEVEL% NEQ 0 (
     color 0c
     echo.
-    echo [ERROR] Event server did not become ready on port 4000.
-    echo Check the separate "Loyadham Server" window for the startup error.
+    echo ===================================================================
+    echo [ERROR] Backend did not become ready on port 3001.
+    echo Check the separate "Loyadham Backend" window for the startup error.
+    echo ===================================================================
     pause
     exit /b 1
 )
 
+echo [*] Starting rebuilt dashboard on http://localhost:5173 ...
+start "Pixel Perfect Dashboard" cmd.exe /k "cd /d "%ROOT%client" && set VITE_HTTP=1&& npm.cmd run dev -- --host 0.0.0.0 --port 5173"
+
+:: Wait for Vite to become ready
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$deadline=(Get-Date).AddSeconds(30); do { try { $response=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5173/dashboard' -TimeoutSec 2; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Seconds 1 } while ((Get-Date) -lt $deadline); exit 1"
+if %ERRORLEVEL% NEQ 0 (
+    color 0c
+    echo.
+    echo [ERROR] Dashboard did not become ready on port 5173.
+    pause
+    exit /b 1
+)
+
+start "" "http://localhost:5173/dashboard"
 :: 5. Launch Cloudflare Tunnel and display QR Code & Network info
 echo [*] Generating Local Network and Public 5G Cloudflare Tunnel...
 pushd "%ROOT%server"

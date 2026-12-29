@@ -12,6 +12,10 @@ function setupWebSocketChannels(io) {
       try {
         const device = pairing_token ? await helpers.getDeviceByPairingToken(pairing_token) : await helpers.getDeviceById(device_id);
         if (!device) return socket.emit('device:error', { message: 'Invalid device' });
+        const previousSocketId = deviceSockets.get(device.id);
+        if (previousSocketId && previousSocketId !== socket.id) {
+          connectedDevices.delete(previousSocketId);
+        }
         connectedDevices.set(socket.id, device.id);
         deviceSockets.set(device.id, socket.id);
         await helpers.updateDeviceStatus(1, -1, -1, -1, '', 0, 0, '', '', device.id);
@@ -39,10 +43,13 @@ function setupWebSocketChannels(io) {
     socket.on('disconnect', async () => {
       try {
         const did = connectedDevices.get(socket.id);
+        connectedDevices.delete(socket.id);
         if (did) {
-          await helpers.setDeviceOffline(did);
-          connectedDevices.delete(socket.id);
+          // Only mark the device offline if this socket still owns the device
+          // (a newer socket may have re-registered it already).
+          if (deviceSockets.get(did) !== socket.id) return;
           deviceSockets.delete(did);
+          await helpers.setDeviceOffline(did);
           await helpers.addLog(null, 'device', 'system', 'Device disconnected', JSON.stringify({ device_id: did }));
           io.of('/production').emit('device:offline', { device_id: did });
         }
@@ -54,6 +61,7 @@ function setupWebSocketChannels(io) {
 
   // In-memory state for active production feed and graphics
   let currentTally = { pgmId: null, pvwId: null };
+  let currentFtb = false;
   let currentOverlay = { active: false, title: 'Loyadham Live', subtitle: 'Global Broadcast' };
   let currentLiveGraphics = {};
   let currentLogoBug = null;
@@ -69,6 +77,7 @@ function setupWebSocketChannels(io) {
 
       // Immediately send active PGM/PVW, overlay, graphics, and media to newly opened windows
       socket.emit('tally-update', currentTally);
+      socket.emit('switcher:ftb', { fadeToBlack: currentFtb });
       if (currentTally.pgmId) socket.emit('device:tally', { deviceId: currentTally.pgmId, state: 'program' });
       socket.emit('overlay-update', currentOverlay);
 
@@ -146,7 +155,8 @@ function setupWebSocketChannels(io) {
         productionNs.emit('switcher:action', data);
       });
       socket.on('switcher:ftb', (data) => {
-        productionNs.emit('switcher:ftb', data);
+        currentFtb = Boolean(data?.fadeToBlack);
+        productionNs.emit('switcher:ftb', { fadeToBlack: currentFtb });
       });
 
       socket.on('camera-cmd', ({ deviceId, cmd, payload }) => {
@@ -162,23 +172,47 @@ function setupWebSocketChannels(io) {
 
   const signalingNs = io.of('/signaling');
   signalingNs.on('connection', (socket) => {
+    socket.data.rooms = new Set();
+
     socket.on('offer', ({ targetId, sdp, streamId }) => {
+      if (!targetId) return;
       signalingNs.to(targetId).emit('offer', { fromId: socket.id, sdp, streamId });
     });
-    socket.on('answer', ({ targetId, sdp }) => {
-      signalingNs.to(targetId).emit('answer', { fromId: socket.id, sdp });
+    socket.on('answer', ({ targetId, sdp, streamId }) => {
+      if (!targetId) return;
+      signalingNs.to(targetId).emit('answer', { fromId: socket.id, sdp, streamId });
     });
     socket.on('ice-candidate', ({ targetId, candidate, streamId }) => {
+      if (!targetId || !candidate) return;
       signalingNs.to(targetId).emit('ice-candidate', { fromId: socket.id, candidate, streamId });
     });
-    socket.on('join-room', ({ roomId }) => {
+    socket.on('join-room', ({ roomId } = {}) => {
+      if (!roomId) return;
       // Check if already in this room — if so, skip to avoid redundant peer-joined/room-peers events
       const room = signalingNs.adapter.rooms.get(roomId);
       if (room && room.has(socket.id)) {
-        // Already in the room — no need to re-join or re-notify
         return;
       }
       socket.join(roomId);
+      socket.data.rooms.add(roomId);
+
+      // PGM relay protocol: viewers (ProgramOutput) sit in 'pgm-master', while
+      // Production instances sit in 'pgm-producers'. Each side gets told about
+      // the other so a reload on either end renegotiates immediately and a
+      // reconnect can reconcile stale viewer ids.
+      if (roomId === 'pgm-producers') {
+        const viewersRoom = signalingNs.adapter.rooms.get('pgm-master');
+        const viewers = viewersRoom ? Array.from(viewersRoom) : [];
+        socket.emit('room-peers', { peers: viewers, roomId: 'pgm-master' });
+        socket.to('pgm-master').emit('peer-joined', { peerId: socket.id, roomId: 'pgm-producers' });
+        return;
+      }
+      if (roomId === 'pgm-master') {
+        // Only relay producers are told a viewer joined; other viewers don't need it.
+        socket.to('pgm-producers').emit('peer-joined', { peerId: socket.id, roomId });
+        return;
+      }
+
       const updatedRoom = signalingNs.adapter.rooms.get(roomId);
       const otherPeers = updatedRoom ? Array.from(updatedRoom).filter(id => id !== socket.id) : [];
       // Notify other peers in room that a new peer joined
@@ -188,16 +222,35 @@ function setupWebSocketChannels(io) {
         socket.emit('room-peers', { peers: otherPeers, roomId });
       }
     });
-    socket.on('request-offer', ({ targetId, roomId }) => {
+    socket.on('request-offer', ({ targetId, roomId } = {}) => {
       if (targetId) {
         signalingNs.to(targetId).emit('need-offer', { fromId: socket.id, roomId });
       } else if (roomId) {
-        socket.to(roomId).emit('need-offer', { fromId: socket.id, roomId });
+        // Broadcast to everyone else in the room (camera or relay owner will offer)
+        const destination = roomId === 'pgm-master' ? 'pgm-producers' : roomId;
+        socket.to(destination).emit('need-offer', { fromId: socket.id, roomId });
       }
     });
-    socket.on('leave-room', ({ roomId }) => {
-      socket.leave(roomId);
+    const broadcastPeerLeft = (roomId) => {
       socket.to(roomId).emit('peer-left', { peerId: socket.id, roomId });
+      if (roomId === 'pgm-master') {
+        socket.to('pgm-producers').emit('peer-left', { peerId: socket.id, roomId });
+      }
+    };
+    socket.on('leave-room', ({ roomId } = {}) => {
+      if (!roomId) return;
+      socket.leave(roomId);
+      socket.data.rooms.delete(roomId);
+      broadcastPeerLeft(roomId);
+    });
+
+    // Notify every room this socket was in so peers can tear down dead
+    // connections immediately instead of waiting for ICE timeouts.
+    socket.on('disconnecting', () => {
+      for (const roomId of socket.rooms) {
+        if (roomId === socket.id) continue;
+        broadcastPeerLeft(roomId);
+      }
     });
   });
 

@@ -1,16 +1,23 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  RadioTower, Plus, CirclePlay, Users, MessagesSquare, Camera, Link2, Trash2,
+  Eye, Activity, Timer, Square, Radio, Globe2, KeyRound, Signal,
+} from 'lucide-react';
+import { PageHeader, StatusBadge, EmptyState } from '../components/ui/kit';
+import Modal from '../components/ui/Modal';
+import { useToast } from '../components/ui/Toast';
 
 /* ═══════════════════════════════════════════════════════════
    STREAM DISTRIBUTION — Multi-Destination Restream
    ═══════════════════════════════════════════════════════════ */
 
 const PLATFORMS = [
-  { id: 'youtube', name: 'YouTube Live', icon: '▶️', color: '#FF0000', urlTemplate: 'rtmp://a.rtmp.youtube.com/live2/' },
-  { id: 'facebook', name: 'Facebook Live', icon: '📘', color: '#1877F2', urlTemplate: 'rtmps://live-api-s.facebook.com:443/rtmp/' },
-  { id: 'twitch', name: 'Twitch', icon: '💜', color: '#9146FF', urlTemplate: 'rtmp://live.twitch.tv/app/' },
-  { id: 'instagram', name: 'Instagram Live', icon: '📷', color: '#E4405F', urlTemplate: 'rtmps://live-upload.instagram.com:443/rtmp/' },
-  { id: 'custom', name: 'Custom RTMP', icon: '🔗', color: '#64748b', urlTemplate: 'rtmp://' },
-  { id: 'srt', name: 'SRT Output', icon: '📡', color: '#06b6d4', urlTemplate: 'srt://' },
+  { id: 'youtube', name: 'YouTube Live', icon: CirclePlay, color: '#ff6b63', urlTemplate: 'rtmp://a.rtmp.youtube.com/live2/' },
+  { id: 'facebook', name: 'Facebook Live', icon: Users, color: '#6cb8ff', urlTemplate: 'rtmps://live-api-s.facebook.com:443/rtmp/' },
+  { id: 'twitch', name: 'Twitch', icon: MessagesSquare, color: '#c9d1e0', urlTemplate: 'rtmp://live.twitch.tv/app/' },
+  { id: 'instagram', name: 'Instagram Live', icon: Camera, color: '#ff9d7a', urlTemplate: 'rtmps://live-upload.instagram.com:443/rtmp/' },
+  { id: 'custom', name: 'Custom RTMP', icon: Link2, color: '#a4a8b0', urlTemplate: 'rtmp://' },
+  { id: 'srt', name: 'SRT Output', icon: RadioTower, color: '#6fe0d0', urlTemplate: 'srt://' },
 ];
 
 const QUALITY_PRESETS = [
@@ -24,6 +31,7 @@ const QUALITY_PRESETS = [
 ];
 
 export default function StreamDistribution() {
+  const toast = useToast();
   const [destinations, setDestinations] = useState([
     { id: 'd1', platform: 'youtube', name: 'Main YouTube Channel', streamKey: '****-****-****-****', url: 'rtmp://a.rtmp.youtube.com/live2/', quality: '1080p30', enabled: true, status: 'idle', viewers: 0, bitrate: 0, uptime: 0 },
     { id: 'd2', platform: 'facebook', name: 'Facebook Page', streamKey: '****-****', url: 'rtmps://live-api-s.facebook.com:443/rtmp/', quality: '720p30', enabled: true, status: 'idle', viewers: 0, bitrate: 0, uptime: 0 },
@@ -59,28 +67,40 @@ export default function StreamDistribution() {
     setGlobalStatus('live');
     setUptimeCounter(0);
     setDestinations(prev => prev.map(d => d.enabled ? { ...d, status: 'live', viewers: Math.floor(Math.random() * 50), bitrate: 2500, uptime: 0 } : d));
+    toast.success('Restream is live', { title: 'Multiplex started' });
   };
 
   const stopAll = () => {
     setGlobalStatus('idle');
     setUptimeCounter(0);
     setDestinations(prev => prev.map(d => ({ ...d, status: 'idle', viewers: 0, bitrate: 0, uptime: 0 })));
+    toast.info('All restream destinations stopped');
   };
 
   const toggleDest = (id) => {
     setDestinations(prev => prev.map(d => d.id === id ? { ...d, status: d.status === 'live' ? 'idle' : (globalStatus === 'live' ? 'live' : 'idle'), enabled: d.status === 'live' ? false : true } : d));
   };
 
-  const removeDest = (id) => setDestinations(prev => prev.filter(d => d.id !== id));
+  const removeDest = (id) => {
+    setDestinations(prev => prev.filter(d => d.id !== id));
+    toast.info('Destination removed');
+  };
+
+  const openAdd = () => {
+    setAddData({ platform: 'youtube', name: '', streamKey: '', url: '', quality: '1080p30', enabled: true });
+    setShowAdd(true);
+  };
 
   const addDestination = () => {
-    if (!addData.name) return;
+    const name = addData.name.trim();
+    if (!name) return;
     const platform = PLATFORMS.find(p => p.id === addData.platform);
     setDestinations(prev => [...prev, {
-      id: `d-${Date.now()}`, ...addData, url: addData.url || platform?.urlTemplate || '', status: 'idle', viewers: 0, bitrate: 0, uptime: 0,
+      id: `d-${Date.now()}`, ...addData, name, url: addData.url || platform?.urlTemplate || '', status: 'idle', viewers: 0, bitrate: 0, uptime: 0,
     }]);
     setShowAdd(false);
     setAddData({ platform: 'youtube', name: '', streamKey: '', url: '', quality: '1080p30', enabled: true });
+    toast.success(`“${name}” added to restream targets`);
   };
 
   const formatUptime = (s) => {
@@ -88,130 +108,242 @@ export default function StreamDistribution() {
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
   };
 
-  return (
-    <div className="stream-dist">
-      <div className="sd-header">
-        <div>
-          <h2 style={{ margin: 0, fontSize: '1.3rem' }}>📡 Stream Distribution</h2>
-          <p style={{ margin: 0, fontSize: '.78rem', color: 'var(--text-muted)' }}>Multi-destination restreaming to YouTube, Facebook, Twitch & more</p>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button className="btn btn-sm btn-outline" onClick={() => setShowAdd(true)}>+ Add Destination</button>
-          {globalStatus === 'idle' ? (
-            <button className="btn btn-sm btn-danger" onClick={goLive} disabled={destinations.filter(d => d.enabled).length === 0}>
-              🔴 GO LIVE
-            </button>
-          ) : (
-            <button className="btn btn-sm btn-outline" onClick={stopAll} style={{ color: '#ef4444', borderColor: '#ef4444' }}>
-              ⏹ STOP ALL
-            </button>
-          )}
-        </div>
-      </div>
+  const liveCount = destinations.filter(d => d.status === 'live').length;
+  const enabledCount = destinations.filter(d => d.enabled).length;
 
-      {/* Global Stats */}
-      {globalStatus === 'live' && (
-        <div className="sd-stats-bar">
-          <div className="sd-stat-chip live">
-            <span className="sd-live-dot"></span> LIVE
+  return (
+    <div className="sdx-page">
+      <PageHeader
+        icon={RadioTower}
+        title="Stream"
+        accent="distribution"
+        description="Multiplex the program feed to YouTube, Facebook, Twitch and any custom RTMP or SRT endpoint — with per-destination health and quality."
+        meta={(
+          <>
+            <StatusBadge tone={globalStatus === 'live' ? 'live' : 'neutral'} pulse={globalStatus === 'live'}>
+              {globalStatus === 'live' ? `On air · ${liveCount} live` : 'Restreamer idle'}
+            </StatusBadge>
+            <StatusBadge tone="accent" dot={false}>{destinations.length} destinations</StatusBadge>
+            <StatusBadge tone="neutral">{enabledCount} armed for launch</StatusBadge>
+          </>
+        )}
+        actions={(
+          <>
+            <button type="button" className="pp-cta-ghost" onClick={openAdd}>
+              <Plus size={15} /> Add destination
+            </button>
+            {globalStatus === 'idle' ? (
+              <button
+                type="button"
+                className="sdx-golive"
+                onClick={goLive}
+                disabled={enabledCount === 0}
+              >
+                <Radio size={14} /> Go live
+              </button>
+            ) : (
+              <button type="button" className="sdx-stopall" onClick={stopAll}>
+                <Square size={12} fill="currentColor" /> Stop all
+              </button>
+            )}
+          </>
+        )}
+      />
+
+      {globalStatus === 'live' ? (
+        <section className="pp-panel sdx-livebar" aria-live="polite">
+          <div className="sdx-livebar-status">
+            <span className="sdx-live-pill"><i /> LIVE</span>
+            <div>
+              <strong>Restreaming now</strong>
+              <span>{liveCount} of {destinations.length} destinations receiving program</span>
+            </div>
           </div>
-          <div className="sd-stat-chip">
-            <span>⏱️</span> {formatUptime(stats.uptime)}
+          <div className="sdx-livebar-stats">
+            <div className="sdx-live-stat">
+              <span><Timer size={13} /> Uptime</span>
+              <strong className="mono">{formatUptime(stats.uptime)}</strong>
+            </div>
+            <div className="sdx-live-stat">
+              <span><Eye size={13} /> Viewers</span>
+              <strong className="mono">{stats.totalViewers.toLocaleString()}</strong>
+            </div>
+            <div className="sdx-live-stat">
+              <span><Activity size={13} /> Total bitrate</span>
+              <strong className="mono">{(stats.totalBitrate / 1000).toFixed(1)} <small>Mbps</small></strong>
+            </div>
+            <div className="sdx-live-stat">
+              <span><Globe2 size={13} /> Active outputs</span>
+              <strong className="mono">{liveCount}<small> / {destinations.length}</small></strong>
+            </div>
           </div>
-          <div className="sd-stat-chip">
-            <span>👁️</span> {stats.totalViewers.toLocaleString()} viewers
+        </section>
+      ) : (
+        <section className="pp-panel sdx-idlebar">
+          <span className="sdx-idlebar-icon"><Signal size={18} /></span>
+          <div className="sdx-idlebar-copy">
+            <strong>Ready when you are</strong>
+            <span>{enabledCount} {enabledCount === 1 ? 'destination is' : 'destinations are'} armed. Starting the multiplex pushes a clean program feed to every enabled endpoint at its chosen quality.</span>
           </div>
-          <div className="sd-stat-chip">
-            <span>📊</span> {(stats.totalBitrate / 1000).toFixed(1)} Mbps total
-          </div>
-          <div className="sd-stat-chip">
-            <span>📡</span> {destinations.filter(d => d.status === 'live').length} / {destinations.length} active
-          </div>
-        </div>
+          <span className="sdx-idlebar-hint mono">RTMP · SRT · 1080p60</span>
+        </section>
       )}
 
       {/* Destination Cards */}
-      <div className="sd-dest-grid">
-        {destinations.map(d => {
-          const platform = PLATFORMS.find(p => p.id === d.platform);
-          return (
-            <div key={d.id} className={`sd-dest-card ${d.status === 'live' ? 'live' : ''}`} style={{ borderLeftColor: platform?.color || '#64748b' }}>
-              <div className="sd-dest-header">
-                <span className="sd-dest-icon" style={{ background: (platform?.color || '#64748b') + '20', color: platform?.color }}>{platform?.icon}</span>
-                <div className="sd-dest-title">
-                  <span className="sd-dest-name">{d.name}</span>
-                  <span className="sd-dest-platform">{platform?.name || d.platform}</span>
+      {destinations.length === 0 ? (
+        <EmptyState
+          icon={RadioTower}
+          title="No stream destinations"
+          description="Add a platform endpoint to start restreaming your program feed."
+          action={<button type="button" className="pp-cta" onClick={openAdd}><Plus size={15} /> Add destination</button>}
+        />
+      ) : (
+        <div className="sdx-grid">
+          {destinations.map(d => {
+            const platform = PLATFORMS.find(p => p.id === d.platform) || PLATFORMS[4];
+            const Icon = platform.icon;
+            const isLive = d.status === 'live';
+            return (
+              <article
+                key={d.id}
+                className={`pp-panel sdx-card ${isLive ? 'is-live' : ''} ${!d.enabled && !isLive ? 'is-paused' : ''}`}
+                style={{ '--plat': platform.color }}
+              >
+                <div className="sdx-card-top">
+                  <span className="sdx-card-icon"><Icon size={18} /></span>
+                  <div className="sdx-card-title">
+                    <h3>{d.name}</h3>
+                    <span>{platform.name}</span>
+                  </div>
+                  <StatusBadge tone={isLive ? 'live' : 'neutral'} pulse={isLive}>
+                    {isLive ? 'Live' : 'Idle'}
+                  </StatusBadge>
                 </div>
-                <div className="sd-dest-status">
-                  {d.status === 'live' ? (
-                    <span className="badge badge-danger" style={{ fontSize: '.55rem', animation: 'pulse 1s infinite' }}>🔴 LIVE</span>
-                  ) : (
-                    <span className="badge badge-default" style={{ fontSize: '.55rem' }}>⚫ Idle</span>
-                  )}
+
+                {isLive && (
+                  <div className="sdx-card-stats">
+                    <div><span>Viewers</span><strong className="mono">{d.viewers}</strong></div>
+                    <div><span>Bitrate</span><strong className="mono">{(d.bitrate / 1000).toFixed(1)}<small> Mbps</small></strong></div>
+                    <div><span>Uptime</span><strong className="mono">{formatUptime(d.uptime)}</strong></div>
+                  </div>
+                )}
+
+                <div className="sdx-card-details">
+                  <div><span>Quality</span><strong>{QUALITY_PRESETS.find(q => q.id === d.quality)?.label || d.quality}</strong></div>
+                  <div><span><KeyRound size={12} /> Stream key</span><strong className="mono">{(d.streamKey || '').replace(/./g, '•').slice(0, 16) || 'Not set'}</strong></div>
+                  <div className="sdx-card-url"><span>Ingest URL</span><strong className="mono">{d.url || platform.urlTemplate}</strong></div>
                 </div>
-              </div>
 
-              {d.status === 'live' && (
-                <div className="sd-dest-stats">
-                  <div className="sd-dest-stat"><span className="sd-dest-stat-val">{d.viewers}</span><span className="sd-dest-stat-label">Viewers</span></div>
-                  <div className="sd-dest-stat"><span className="sd-dest-stat-val">{(d.bitrate / 1000).toFixed(1)}</span><span className="sd-dest-stat-label">Mbps</span></div>
-                  <div className="sd-dest-stat"><span className="sd-dest-stat-val">{formatUptime(d.uptime)}</span><span className="sd-dest-stat-label">Uptime</span></div>
+                <div className="sdx-card-actions">
+                  <button
+                    type="button"
+                    className={`sdx-dest-toggle ${isLive ? 'is-stop' : ''}`}
+                    onClick={() => toggleDest(d.id)}
+                  >
+                    {isLive ? <><Square size={11} fill="currentColor" /> Stop</> : <><CirclePlay size={14} /> Start</>}
+                  </button>
+                  <span className="sdx-card-state mono">{isLive ? 'Encoding' : d.enabled ? 'Armed' : 'Bypassed'}</span>
+                  <button type="button" className="sdx-card-del" onClick={() => removeDest(d.id)} aria-label={`Remove ${d.name}`} title="Remove destination">
+                    <Trash2 size={14} />
+                  </button>
                 </div>
-              )}
+              </article>
+            );
+          })}
 
-              <div className="sd-dest-details">
-                <div className="sd-dest-detail"><span>Quality:</span><span>{QUALITY_PRESETS.find(q => q.id === d.quality)?.label || d.quality}</span></div>
-                <div className="sd-dest-detail"><span>Key:</span><span style={{ fontFamily: 'var(--mono)' }}>{d.streamKey?.replace(/./g, '•').slice(0, 16)}</span></div>
-              </div>
-
-              <div className="sd-dest-actions">
-                <button className={`btn btn-xs ${d.status === 'live' ? 'btn-danger' : 'btn-primary'}`} onClick={() => toggleDest(d.id)}>
-                  {d.status === 'live' ? '⏹ Stop' : '▶ Start'}
-                </button>
-                <button className="btn btn-xs btn-outline" style={{ color: '#ef4444' }} onClick={() => removeDest(d.id)}>🗑️</button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Add Destination Modal */}
-      {showAdd && (
-        <div className="modal-overlay" onClick={() => setShowAdd(false)}>
-          <div className="modal" style={{ maxWidth: 550 }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>Add Stream Destination</h3>
-              <button className="btn btn-icon btn-ghost" onClick={() => setShowAdd(false)}>✕</button>
-            </div>
-            <div className="modal-body" style={{ display: 'grid', gap: 12 }}>
-              <div className="form-group">
-                <label className="form-label">Platform</label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
-                  {PLATFORMS.map(p => (
-                    <button key={p.id} className={`btn btn-xs ${addData.platform === p.id ? 'btn-primary' : 'btn-outline'}`}
-                      style={addData.platform === p.id ? { background: p.color, borderColor: p.color } : {}} onClick={() => setAddData({ ...addData, platform: p.id, url: p.urlTemplate })}>
-                      {p.icon} {p.name}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="form-group"><label className="form-label">Name</label><input className="form-input" value={addData.name} onChange={e => setAddData({...addData, name: e.target.value})} placeholder="My YouTube Channel" /></div>
-              <div className="form-group"><label className="form-label">Stream Key</label><input className="form-input" type="password" value={addData.streamKey} onChange={e => setAddData({...addData, streamKey: e.target.value})} placeholder="xxxx-xxxx-xxxx-xxxx" /></div>
-              <div className="form-group"><label className="form-label">RTMP URL</label><input className="form-input" value={addData.url} onChange={e => setAddData({...addData, url: e.target.value})} /></div>
-              <div className="form-group">
-                <label className="form-label">Quality</label>
-                <select className="form-input" value={addData.quality} onChange={e => setAddData({...addData, quality: e.target.value})}>
-                  {QUALITY_PRESETS.map(q => <option key={q.id} value={q.id}>{q.label}{q.bitrate ? ` (${q.bitrate} kbps)` : ''}</option>)}
-                </select>
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button className="btn btn-outline" onClick={() => setShowAdd(false)}>Cancel</button>
-              <button className="btn btn-primary" onClick={addDestination}>+ Add Destination</button>
-            </div>
-          </div>
+          <button type="button" className="sdx-add-card" onClick={openAdd}>
+            <span className="sdx-add-icon"><Plus size={18} /></span>
+            <strong>Add destination</strong>
+            <span>YouTube, Facebook, Twitch, custom RTMP or SRT.</span>
+          </button>
         </div>
       )}
+
+      {/* Add Destination Modal */}
+      <Modal
+        open={showAdd}
+        onClose={() => setShowAdd(false)}
+        eyebrow="Restream target"
+        title="Add stream destination"
+        size="lg"
+        footer={(
+          <>
+            <button type="button" className="pp-cta-ghost" onClick={() => setShowAdd(false)}>Cancel</button>
+            <button type="button" className="pp-cta" onClick={addDestination} disabled={!addData.name.trim()}>
+              <Plus size={15} /> Add destination
+            </button>
+          </>
+        )}
+      >
+        <div className="pp-field">
+          <label>Platform</label>
+          <div className="sdx-platform-grid" role="group" aria-label="Choose platform">
+            {PLATFORMS.map(p => {
+              const Icon = p.icon;
+              const active = addData.platform === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`sdx-platform ${active ? 'active' : ''}`}
+                  style={{ '--plat': p.color }}
+                  aria-pressed={active}
+                  onClick={() => setAddData({ ...addData, platform: p.id, url: p.urlTemplate })}
+                >
+                  <Icon size={16} />
+                  <span>{p.name}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="pp-form-grid">
+          <div className="pp-field">
+            <label htmlFor="sdx-name">Destination name</label>
+            <input
+              id="sdx-name"
+              className="pp-input"
+              value={addData.name}
+              onChange={e => setAddData({ ...addData, name: e.target.value })}
+              placeholder="My YouTube Channel"
+              autoFocus
+            />
+          </div>
+          <div className="pp-field">
+            <label htmlFor="sdx-quality">Quality preset</label>
+            <select
+              id="sdx-quality"
+              className="pp-input"
+              value={addData.quality}
+              onChange={e => setAddData({ ...addData, quality: e.target.value })}
+            >
+              {QUALITY_PRESETS.map(q => <option key={q.id} value={q.id}>{q.label}{q.bitrate ? ` (${q.bitrate} kbps)` : ''}</option>)}
+            </select>
+          </div>
+          <div className="pp-field">
+            <label htmlFor="sdx-key">Stream key</label>
+            <input
+              id="sdx-key"
+              className="pp-input mono"
+              type="password"
+              value={addData.streamKey}
+              onChange={e => setAddData({ ...addData, streamKey: e.target.value })}
+              placeholder="xxxx-xxxx-xxxx-xxxx"
+              autoComplete="off"
+            />
+          </div>
+          <div className="pp-field">
+            <label htmlFor="sdx-url">Ingest URL</label>
+            <input
+              id="sdx-url"
+              className="pp-input mono"
+              value={addData.url}
+              onChange={e => setAddData({ ...addData, url: e.target.value })}
+              placeholder="rtmp://"
+            />
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

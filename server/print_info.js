@@ -6,7 +6,7 @@ const fs = require('fs');
 
 const cloudflareUrlFile = path.join(__dirname, 'cloudflare_url.txt');
 const cloudflaredPath = path.join(__dirname, '..', 'cloudflared.exe');
-const tunnelTarget = 'http://localhost:4000';
+const tunnelTarget = 'http://localhost:5173';
 const maxRetries = 12;
 const retryDelayMs = 5000;
 const quickTunnelUrlPattern = /https:\/\/(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com/;
@@ -29,7 +29,7 @@ console.log('\n===================================================');
 console.log('  SERVER IS RUNNING! (Keep all windows open)');
 console.log('===================================================');
 console.log('\n💻 1. DASHBOARD (Your Laptop):');
-console.log('   Go to: http://localhost:4000');
+console.log('   Go to: http://localhost:5173/dashboard');
 console.log('\n🎥 2. DJI / GOPRO (Local Event Wi-Fi):');
 console.log(`   RTMP URL: rtmp://${localIP}:1935/live/dji1`);
 console.log(`   (Or use dji2, gopro1, etc for multiple cameras)`);
@@ -104,7 +104,7 @@ if (!fs.existsSync(cloudflaredPath)) {
       } else {
         console.error('\n[ERROR] Could not generate a Cloudflare link after multiple attempts.');
         console.error('Check internet access and DNS for api.trycloudflare.com, then restart start_event.bat.');
-        console.error('The local event server is still running at http://localhost:4000.');
+        console.error('The dashboard is available at http://localhost:5173/dashboard and the API at http://localhost:3001.');
         console.error('Keeping this window open so the local event server session does not end.');
         setInterval(() => {}, 60000);
       }

@@ -1,8 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import {
+  Eye, X, ArrowLeft, ArrowRight, Play, UserRound, Clock3, MoonStar, Radio,
+  MessageCircle, Wifi, WifiOff, Loader2,
+} from 'lucide-react';
 import { socket } from '../socket';
 import Chat from '../components/Chat';
 import { getIceConfig } from '../webrtc';
+import { LoyadhamMark, StatusBadge } from '../components/ui/kit';
 
 export default function Watch() {
   const navigate = useNavigate();
@@ -132,45 +137,65 @@ export default function Watch() {
   // ── Username prompt screen ──────────────────────────────────────────────────
   if (showPrompt) {
     return (
-      <div className="prompt-page">
-        <div className="prompt-card glass-panel">
-          <span className="om-glow" style={{ fontSize: '2.8rem' }}>🕉️</span>
+      <div className="watchx-prompt">
+        <div className="pp-ambient" aria-hidden="true">
+          <span className="pp-ambient-glow pp-glow-a" />
+          <span className="pp-ambient-glow pp-glow-b" />
+          <span className="pp-ambient-grid" />
+          <span className="pp-ambient-noise" />
+        </div>
 
-          {/* Show stream status during prompt */}
+        <div className="watchx-prompt-card">
+          <div className="watchx-prompt-brand">
+            <span className="watchx-prompt-mark"><LoyadhamMark size={42} /></span>
+            <div>
+              <strong>Loyadham</strong>
+              <span>Live spiritual broadcast</span>
+            </div>
+          </div>
+
           {streamState.active ? (
-            <div className="prompt-status">
-              <span className="live-badge sm"><span className="live-dot" /> LIVE</span>
-              <span style={{ color: 'var(--text-muted)' }}>{streamState.viewerCount} watching</span>
+            <div className="watchx-prompt-status is-live">
+              <span className="homex-live-badge"><i /> LIVE</span>
+              <span className="watchx-prompt-viewers"><Eye size={13} /> {streamState.viewerCount} watching</span>
             </div>
           ) : (
-            <div className="prompt-status">⭕ No stream right now</div>
+            <div className="watchx-prompt-status">
+              <span className="watchx-standby"><Clock3 size={12} /> No stream right now</span>
+              <span>Waiting room is open</span>
+            </div>
           )}
 
-          <h2>Join the Stream</h2>
-          <p>Enter your name to watch and participate in live chat</p>
+          <h2>Join the stream</h2>
+          <p>Enter your name to watch and participate in live chat.</p>
 
-          <input
-            id="viewer-name-input"
-            className="field-input"
-            type="text"
-            placeholder="Your name..."
-            value={nameInput}
-            onChange={e => setNameInput(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && joinStream()}
-            maxLength={30}
-            autoFocus
-          />
+          <div className="watchx-prompt-field">
+            <UserRound size={16} />
+            <input
+              id="viewer-name-input"
+              className="watchx-input"
+              type="text"
+              placeholder="Your name…"
+              value={nameInput}
+              onChange={e => setNameInput(e.target.value)}
+              onKeyDown={e => e.key === 'Enter' && joinStream()}
+              maxLength={30}
+              autoFocus
+            />
+          </div>
 
           <button
             id="join-stream-btn"
-            className="btn btn-primary"
+            className="homex-watch-btn watchx-join-btn"
             onClick={joinStream}
           >
-            {streamState.active ? '▶ Watch Live' : '▶ Go to Waiting Room'}
+            {streamState.active
+              ? <><Play size={16} fill="currentColor" /> Watch live</>
+              : <>Go to waiting room <ArrowRight size={15} /></>}
           </button>
 
-          <button className="btn-ghost prompt-back" onClick={() => navigate('/')}>
-            ← Back
+          <button type="button" className="watchx-back" onClick={() => navigate('/')}>
+            <ArrowLeft size={14} /> Back to Loyadham
           </button>
         </div>
       </div>
@@ -178,27 +203,39 @@ export default function Watch() {
   }
 
   // ── Main watch page ─────────────────────────────────────────────────────────
+  const connectionLabel = connStatus === 'connected'
+    ? 'Connected'
+    : connStatus === 'offline'
+      ? 'Offline'
+      : connStatus === 'failed'
+        ? 'Connection failed'
+        : streamState.active ? 'Connecting' : 'Waiting';
+
   return (
-    <div className="watch-page">
-      {/* Header */}
-      <header className="watch-header glass-panel">
-        <div className="watch-header-left">
-          <span style={{ fontSize: '1.4rem' }}>🕉️</span>
-          <span className="watch-brand">Loyadham Live</span>
+    <div className="watchx-page">
+      <header className="watchx-header">
+        <div className="watchx-header-left">
+          <span className="watchx-header-mark"><LoyadhamMark size={30} /></span>
+          <div className="watchx-header-copy">
+            <strong>Loyadham Live</strong>
+            <span>Live spiritual broadcast</span>
+          </div>
           {streamState.active && (
-            <span className="live-badge sm"><span className="live-dot" /> LIVE</span>
+            <span className="homex-live-badge sm"><i /> LIVE</span>
           )}
         </div>
-        <div className="watch-header-right">
-          <span className="viewer-pill">👁️ {streamState.viewerCount}</span>
-          <button className="btn-icon" onClick={() => navigate('/')} title="Leave">✕</button>
+        <div className="watchx-header-right">
+          <span className="watchx-viewers"><Eye size={14} /> <strong>{streamState.viewerCount}</strong><small>watching</small></span>
+          <button type="button" className="watchx-leave" onClick={() => navigate('/')} title="Leave stream" aria-label="Leave stream">
+            <X size={16} />
+          </button>
         </div>
       </header>
 
-      <div className="watch-body">
+      <div className="watchx-body">
         {/* Video area */}
-        <div className="video-section">
-          <div className="video-wrapper">
+        <section className="watchx-video-col">
+          <div className="watchx-video-frame">
             {/* Always render video so videoRef is available when ontrack fires.
                 Hiding via CSS instead of conditional rendering fixes the black video bug. */}
             <video
@@ -206,46 +243,86 @@ export default function Watch() {
               id="stream-video"
               autoPlay
               playsInline
-              className="stream-video"
+              className="watchx-video"
               style={{ display: connStatus === 'connected' ? 'block' : 'none' }}
             />
 
             {connStatus !== 'connected' && (
               connStatus === 'offline' ? (
-                <div className="video-placeholder">
-                  <div className="placeholder-icon">📿</div>
+                <div className="watchx-placeholder">
+                  <span className="watchx-placeholder-mark"><MoonStar size={30} strokeWidth={1.4} /></span>
                   <h3>Stream has ended</h3>
-                  <p>Thank you for watching. May you be blessed. 🙏</p>
-                  <button className="btn btn-secondary" style={{ marginTop: 8 }} onClick={() => navigate('/')}>
-                    ← Go Home
+                  <p>Thank you for watching. May you be blessed.</p>
+                  <button type="button" className="homex-watch-btn watchx-placeholder-btn" onClick={() => navigate('/')}>
+                    <ArrowLeft size={15} /> Go home
                   </button>
                 </div>
               ) : (
-                <div className="video-placeholder">
-                  <div className="placeholder-icon placeholder-spin">🕉️</div>
+                <div className="watchx-placeholder">
+                  <span className={`watchx-placeholder-mark ${streamState.active ? 'is-connecting' : ''}`}>
+                    <LoyadhamMark size={42} />
+                    {streamState.active && <span className="watchx-ring" aria-hidden="true" />}
+                  </span>
                   <h3>{streamState.active ? 'Connecting to stream…' : 'Waiting for stream to start'}</h3>
                   <p>
                     {streamState.active
                       ? 'Setting up your live connection, please wait…'
                       : 'You will be connected automatically when Loyadham goes live.'}
                   </p>
+                  <StatusBadge tone={streamState.active ? 'warn' : 'neutral'}>
+                    {streamState.active ? <><Loader2 size={11} className="spin" /> Negotiating WebRTC</> : 'Standby · auto-connect is on'}
+                  </StatusBadge>
                 </div>
               )
             )}
+
+            {connStatus === 'connected' && (
+              <div className="watchx-overlay-live">
+                <span className="homex-live-badge sm"><i /> LIVE</span>
+                <span className="watchx-overlay-viewers"><Eye size={12} /> {streamState.viewerCount}</span>
+              </div>
+            )}
           </div>
 
-          {streamState.title && connStatus === 'connected' && (
-            <div className="stream-title-bar">{streamState.title}</div>
-          )}
-        </div>
+          <div className="watchx-under">
+            <div className="watchx-under-main">
+              <span className="pp-eyebrow">Now watching</span>
+              <h1>
+                {connStatus === 'connected' && streamState.title
+                  ? streamState.title
+                  : streamState.active
+                    ? 'Connecting to Loyadham Live'
+                    : 'Waiting for the next broadcast'}
+              </h1>
+              <p>
+                {connStatus === 'connected'
+                  ? 'You are watching the live broadcast. Say hello in the chat and stay for the whole program.'
+                  : streamState.active
+                    ? 'Your stream will begin as soon as the connection is ready.'
+                    : 'This page will connect automatically when the broadcast begins.'}
+              </p>
+            </div>
+            <div className="watchx-under-meta">
+              <StatusBadge tone={connStatus === 'connected' ? 'on' : streamState.active ? 'warn' : 'neutral'}>
+                {connStatus === 'connected' ? <Wifi size={11} /> : <WifiOff size={11} />}
+                {connectionLabel}
+              </StatusBadge>
+              <span className="watchx-meta-chip"><Radio size={12} /> WebRTC feed</span>
+              <span className="watchx-meta-chip"><MessageCircle size={12} /> Live chat</span>
+              <span className="watchx-meta-chip mono">Signed in as {username}</span>
+            </div>
+          </div>
+        </section>
 
         {/* Chat sidebar */}
-        <Chat
-          messages={messages}
-          onSend={sendMessage}
-          username={username}
-          disabled={!streamState.active}
-        />
+        <aside className="watchx-chat-col" aria-label="Live chat">
+          <Chat
+            messages={messages}
+            onSend={sendMessage}
+            username={username}
+            disabled={!streamState.active}
+          />
+        </aside>
       </div>
     </div>
   );

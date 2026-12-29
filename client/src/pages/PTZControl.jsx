@@ -1,447 +1,539 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { ptzApi, devicesApi } from '../api/client';
+import {
+  Focus, RefreshCw, Plus, Video, Webcam, Radio, ChevronLeft, ChevronRight, ChevronUp, ChevronDown,
+  Smartphone, VideoOff, PlugZap, Trash2, Loader2, ExternalLink, Target, Save, House, ZoomIn, ZoomOut,
+  Crosshair, Grid3X3, Frame, Compass, Maximize2, Camera, Volume2, VolumeX, SwitchCamera,
+  Flashlight, Mic, Activity, Keyboard, MonitorPlay, Wifi, SlidersHorizontal,
+  Aperture, Check, X, ArrowUpLeft, ArrowUpRight, ArrowDownLeft, ArrowDownRight, Info,
+} from 'lucide-react';
+import { ptzApi } from '../api/client';
 import { productionSocket, signalingSocket } from '../socket';
-import { getIceConfig } from '../webrtc';
+import { getIceConfig, closePeer, stopMediaStream } from '../webrtc';
+import { PageHeader, StatusBadge, Kbd } from '../components/ui/kit';
+import Modal from '../components/ui/Modal';
+import { useToast } from '../components/ui/Toast';
+import { Reveal } from '../components/ui/motion';
 
-/* ═══════════════════════════════════════════════════════════
-   PTZ CAMERA CONTROL — BROADCAST COMMAND CONSOLE
-   Professional High-End Pan/Tilt/Zoom Workstation
-   ═══════════════════════════════════════════════════════════ */
+/* ---------------------------------------------------------------------------
+   PTZ CONTROL — broadcast camera robotics desk
+   Pan / tilt / zoom / focus, live WebRTC & direct HTTP monitoring, tallies,
+   telemetry, presets and phone-camera remote commands.
+   --------------------------------------------------------------------------- */
 
 const PROTOCOLS = ['VISCA', 'VISCA-over-IP', 'ONVIF', 'CGI', 'NDI'];
 const SPEED_PRESETS = [
-  { label: '1x Slow', value: 1 },
-  { label: '3x Norm', value: 3 },
-  { label: '5x Fast', value: 5 },
-  { label: '10x Max', value: 10 },
+  { value: 1, label: '1x', hint: 'Slow' },
+  { value: 3, label: '3x', hint: 'Norm' },
+  { value: 5, label: '5x', hint: 'Fast' },
+  { value: 10, label: '10x', hint: 'Max' },
 ];
+const SOURCE_OPTIONS = [
+  { id: 'camera', label: 'Live camera', Icon: Video },
+  { id: 'pgm', label: 'PGM master', Icon: Radio },
+  { id: 'webcam', label: 'PC webcam', Icon: Webcam },
+];
+const SHORTCUTS = [
+  { label: 'Pan / tilt', keys: ['W', 'A', 'S', 'D'] },
+  { label: 'Zoom in / out', keys: ['+', '−', 'E', 'Q'] },
+  { label: 'Home position', keys: ['H'] },
+  { label: 'Recall preset', keys: ['1', '–', '9'] },
+  { label: 'Cycle camera', keys: ['[', ']'] },
+];
+const EMPTY_ADD_FORM = { name: '', model: '', ip: '', port: '80', protocol: 'VISCA', streamUrl: '' };
 
-/* ═══════════════════════════════════════════════════════════
-   TACTILE CAPSULE SLIDER COMPONENT
-   Broadcast Control Desk Custom Slider with Inward Guides
-   ═══════════════════════════════════════════════════════════ */
-function TactileCapsuleSlider({
-  label,
-  icon,
-  value = 50,
-  min = 0,
-  max = 100,
-  step = 1,
-  onChange,
-  disabled = false,
-  displayValue,
-  unit = '%',
-  onNudge,
-  onReset,
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const fmtSigned = (n) => `${Number(n) > 0 ? '+' : ''}${Number(n || 0).toFixed(1)}°`;
+const fmtDeg = (n) => `${Number(n) > 0 ? '+' : ''}${Math.round(Number(n) || 0)}°`;
+
+/* ── Capsule slider: pointer-draggable, nudge arrows, reset core, keyboard ── */
+function CapsuleSlider({
+  label, icon: Icon, value = 50, min = 0, max = 100, step = 1,
+  onChange, disabled = false, displayValue, unit = '%', onNudge, onReset,
 }) {
-  const [isDragging, setIsDragging] = useState(false);
-  const clampedVal = Math.max(min, Math.min(max, typeof value === 'number' && !isNaN(value) ? value : 50));
-  const pct = Math.max(0, Math.min(100, ((clampedVal - min) / (max - min)) * 100));
+  const [dragging, setDragging] = useState(false);
+  const draggingRef = useRef(false);
+  const trackRef = useRef(null);
+  const safeVal = typeof value === 'number' && !Number.isNaN(value) ? value : 50;
+  const clampedVal = clamp(safeVal, min, max);
+  const pct = clamp(((clampedVal - min) / (max - min)) * 100, 0, 100);
+
+  const commit = (next) => {
+    if (disabled) return;
+    const rounded = Math.round((next - min) / step) * step + min;
+    const value_ = clamp(rounded, min, max);
+    if (value_ !== clampedVal) onChange?.(value_);
+  };
+
+  const valueFromX = (clientX) => {
+    const el = trackRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const usable = Math.max(1, rect.width - 40);
+    const ratio = clamp((clientX - rect.left - 20) / usable, 0, 1);
+    commit(min + ratio * (max - min));
+  };
+
+  const endDrag = (e) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragging(false);
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch (_) {}
+  };
+
+  const handleKey = (e) => {
+    if (disabled) return;
+    let delta = 0;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') delta = -step;
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') delta = step;
+    else if (e.key === 'Home') { e.preventDefault(); e.stopPropagation(); onChange?.(min); return; }
+    else if (e.key === 'End') { e.preventDefault(); e.stopPropagation(); onChange?.(max); return; }
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    onChange?.(clamp(Math.round(clampedVal + delta), min, max));
+  };
 
   return (
-    <div className="ptz-tactile-slider-wrapper">
-      <div className="ptz-tactile-slider-header">
-        <span className="ptz-tactile-slider-label">
-          {icon} {label}
-        </span>
-        <span className="ptz-tactile-slider-value">
-          {displayValue !== undefined ? displayValue : `${clampedVal}${unit}`}
-        </span>
+    <div className={`ptzc-slider ${disabled ? 'is-disabled' : ''}`}>
+      <div className="ptzc-slider-head">
+        <span className="ptzc-slider-label">{Icon && <Icon size={12} />}{label}</span>
+        <span className="ptzc-slider-val">{displayValue !== undefined ? displayValue : `${Math.round(clampedVal)}${unit}`}</span>
       </div>
-
-      <div className={`ptz-tactile-capsule-track ${disabled ? 'disabled' : ''} ${isDragging ? 'active' : ''}`}>
-        {/* Subtle center groove */}
-        <div className="ptz-capsule-groove" />
-
-        {/* Center detent mark */}
-        <div className="ptz-capsule-detent" style={{ left: '50%' }} />
-
-        {/* Thumb Assembly containing [ ▶ [ ▼ ] ◀ ] */}
-        <div
-          className="ptz-capsule-thumb-assembly"
-          style={{
-            left: `calc(32px + (100% - 64px) * ${pct / 100})`,
-          }}
-        >
-          {/* Left inward guide arrow ▶ */}
-          <div
-            className="ptz-capsule-arrow"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (disabled) return;
-              if (onNudge) onNudge(-5);
-              else if (onChange) onChange(Math.max(min, clampedVal - 5));
-            }}
-            title="Step Down (-5%)"
-          >
-            <svg width="8" height="10" viewBox="0 0 8 10" fill="currentColor">
-              <polygon points="1,1 7,5 1,9" />
-            </svg>
-          </div>
-
-          {/* Cyan Thumb with Down Triangle ▼ */}
-          <div
-            className={`ptz-capsule-thumb ${isDragging ? 'dragging' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (onReset) onReset();
-            }}
-            title={onReset ? 'Click to reset to default' : undefined}
-          >
-            <svg width="10" height="9" viewBox="0 0 10 9" fill="#ffffff">
-              <polygon points="1,1.5 9,1.5 5,8" />
-            </svg>
-          </div>
-
-          {/* Right inward guide arrow ◀ */}
-          <div
-            className="ptz-capsule-arrow"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (disabled) return;
-              if (onNudge) onNudge(5);
-              else if (onChange) onChange(Math.min(max, clampedVal + 5));
-            }}
-            title="Step Up (+5%)"
-          >
-            <svg width="8" height="10" viewBox="0 0 8 10" fill="currentColor">
-              <polygon points="7,1 1,5 7,9" />
-            </svg>
-          </div>
+      <div
+        ref={trackRef}
+        className={`ptzc-slider-track ${dragging ? 'is-dragging' : ''} ${disabled ? 'is-disabled' : ''}`}
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={label}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={Math.round(clampedVal)}
+        aria-disabled={disabled}
+        onKeyDown={handleKey}
+        onPointerDown={(e) => {
+          if (disabled || e.button !== 0) return;
+          e.preventDefault();
+          draggingRef.current = true;
+          setDragging(true);
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          valueFromX(e.clientX);
+        }}
+        onPointerMove={(e) => { if (draggingRef.current) valueFromX(e.clientX); }}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onLostPointerCapture={() => { draggingRef.current = false; setDragging(false); }}
+      >
+        <div className="ptzc-slider-groove">
+          <span style={{ width: `calc((100% - 40px) * ${pct / 100})` }} />
         </div>
-
-        {/* Overlay native range input for seamless drag/touch/accessibility */}
-        <input
-          type="range"
-          min={min}
-          max={max}
-          step={step}
-          value={clampedVal}
-          disabled={disabled}
-          className="ptz-capsule-range-native"
-          onChange={(e) => {
-            if (onChange) onChange(parseInt(e.target.value, 10));
-          }}
-          onMouseDown={() => setIsDragging(true)}
-          onMouseUp={(e) => {
-            setIsDragging(false);
-            e.target.blur();
-          }}
-          onTouchStart={() => setIsDragging(true)}
-          onTouchEnd={(e) => {
-            setIsDragging(false);
-            e.target.blur();
-          }}
-        />
+        <div className="ptzc-slider-detent" aria-hidden="true" />
+        <div className="ptzc-slider-thumb" style={{ left: `calc(20px + (100% - 40px) * ${pct / 100})` }}>
+          <button
+            type="button" tabIndex={-1} className="ptzc-slider-arrow" disabled={disabled}
+            aria-label={`Decrease ${label}`} title="Nudge down"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); if (onNudge) onNudge(-5); else commit(clampedVal - 5); }}
+          ><ChevronLeft size={11} /></button>
+          <button
+            type="button" tabIndex={-1} className="ptzc-slider-core" disabled={disabled}
+            aria-label={`Reset ${label}`} title={onReset ? 'Reset to default' : label}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); if (onReset) onReset(); }}
+          ><ChevronDown size={11} /></button>
+          <button
+            type="button" tabIndex={-1} className="ptzc-slider-arrow" disabled={disabled}
+            aria-label={`Increase ${label}`} title="Nudge up"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); if (onNudge) onNudge(5); else commit(clampedVal + 5); }}
+          ><ChevronRight size={11} /></button>
+        </div>
       </div>
     </div>
   );
 }
 
 export default function PTZControl() {
+  const toast = useToast();
+
   const [cameras, setCameras] = useState([]);
   const [activeCam, setActiveCam] = useState(null);
-  const [videoSource, setVideoSource] = useState('camera'); // 'camera' | 'pgm' | 'webcam'
+  const [videoSource, setVideoSource] = useState('camera');
   const [hasLiveVideo, setHasLiveVideo] = useState(false);
+  const [directLive, setDirectLive] = useState(false);
+  const [directError, setDirectError] = useState(false);
+  const [feedRetry, setFeedRetry] = useState(0);
+  const [connectingMsg, setConnectingMsg] = useState('Initializing video feed...');
   const [isMuted, setIsMuted] = useState(true);
   const [showCrosshair, setShowCrosshair] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
   const [showSafeAreas, setShowSafeAreas] = useState(false);
   const [showHorizon, setShowHorizon] = useState(true);
   const [digitalPTZ, setDigitalPTZ] = useState(false);
-  const [videoFit, setVideoFit] = useState('contain'); // 'contain' | 'cover'
+  const [videoFit, setVideoFit] = useState('contain');
   const [presets, setPresets] = useState([]);
   const [storeModeActive, setStoreModeActive] = useState(false);
   const [speed, setSpeed] = useState(5);
   const [autoFocus, setAutoFocus] = useState(true);
   const [joystickActive, setJoystickActive] = useState(false);
   const [joystickPos, setJoystickPos] = useState({ x: 0, y: 0 });
-  const [showAddCamera, setShowAddCamera] = useState(false);
-  const [addForm, setAddForm] = useState({ name: '', model: '', ip: '', port: 80, protocol: 'VISCA', streamUrl: '' });
-  const [connectionStatus, setConnectionStatus] = useState({});
+  const [localPTZ, setLocalPTZ] = useState({ pan: 0, tilt: 0, zoom: 50, focus: 50 });
+  const [tallyRaw, setTallyRaw] = useState({ pgmId: null, pvwId: null });
+  const [telemetry, setTelemetry] = useState({ resolution: '', fps: 0, bitrate: 0, battery: -1, signal: -1 });
   const [isMoving, setIsMoving] = useState(false);
   const [lastAction, setLastAction] = useState('');
-  const [localPTZ, setLocalPTZ] = useState({ pan: 0, tilt: 0, zoom: 50, focus: 50 });
-  const [tally, setTally] = useState('off'); // 'pgm' | 'pvw' | 'off'
-  const [telemetry, setTelemetry] = useState({ resolution: '', fps: 0, bitrate: 0, battery: -1, signal: -1 });
-  const [connectingMsg, setConnectingMsg] = useState('Initializing video feed...');
   const [shortcutFeedback, setShortcutFeedback] = useState(null);
   const [activeKeyHighlight, setActiveKeyHighlight] = useState(null);
   const [targetReticle, setTargetReticle] = useState(null);
-  const [vuLevel, setVuLevel] = useState({ left: 35, right: 38 });
+  const [vuLevel, setVuLevel] = useState({ left: 10, right: 10 });
+  const [connectionStatus, setConnectionStatus] = useState({});
+  const [refreshing, setRefreshing] = useState(false);
 
-  // Refs
-  const joystickAreaRef = useRef(null);
-  const moveTimerRef = useRef(null);
-  const videoRef = useRef(null);
-  const peerConnRef = useRef(null);
-  const remoteStreamRef = useRef(null);
-  const iceQueueRef = useRef([]);
-  const webcamStreamRef = useRef(null);
-  const retryTimerRef = useRef(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addForm, setAddForm] = useState(EMPTY_ADD_FORM);
+  const [addError, setAddError] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [presetModal, setPresetModal] = useState(null);
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [confirmPreset, setConfirmPreset] = useState(null);
+  const [deletingPreset, setDeletingPreset] = useState(false);
+  const [confirmCamera, setConfirmCamera] = useState(null);
+  const [removingCamera, setRemovingCamera] = useState(false);
+
+  const camerasRef = useRef([]);
   const activeCamRef = useRef(null);
   const videoSourceRef = useRef(videoSource);
   const localPTZRef = useRef(localPTZ);
   const speedRef = useRef(speed);
   const presetsRef = useRef(presets);
   const storeModeRef = useRef(storeModeActive);
+  const autoFocusRef = useRef(autoFocus);
+  const isMutedRef = useRef(isMuted);
+  const modalOpenRef = useRef(false);
+
+  const joystickAreaRef = useRef(null);
+  const joystickCleanupRef = useRef(null);
+  const viewportRef = useRef(null);
+  const videoContainerRef = useRef(null);
+  const videoRef = useRef(null);
+  const peerConnRef = useRef(null);
+  const remoteStreamRef = useRef(null);
+  const iceQueueRef = useRef([]);
+  const webcamStreamRef = useRef(null);
+  const retryTimerRef = useRef(null);
+  const moveTimerRef = useRef(null);
+  const movingTimerRef = useRef(null);
   const feedbackTimerRef = useRef(null);
   const highlightTimerRef = useRef(null);
   const reticleTimerRef = useRef(null);
 
+  camerasRef.current = cameras;
   activeCamRef.current = activeCam;
   videoSourceRef.current = videoSource;
-  localPTZRef.current = localPTZ;
   speedRef.current = speed;
   presetsRef.current = presets;
   storeModeRef.current = storeModeActive;
+  autoFocusRef.current = autoFocus;
+  isMutedRef.current = isMuted;
+  modalOpenRef.current = addOpen || Boolean(presetModal) || Boolean(confirmPreset) || Boolean(confirmCamera);
 
-  const setShortcutBadge = (text, keyType) => {
+  const cam = cameras.find((c) => c.id === activeCam) || null;
+  const isPhone = Boolean(cam?.isPhone);
+  const isPgmTally = Boolean(cam && tallyRaw.pgmId && (tallyRaw.pgmId === cam.deviceId || tallyRaw.pgmId === cam.id));
+  const isPvwTally = Boolean(cam && !isPgmTally && tallyRaw.pvwId && (tallyRaw.pvwId === cam.deviceId || tallyRaw.pvwId === cam.id));
+  const tally = isPgmTally ? 'pgm' : isPvwTally ? 'pvw' : 'off';
+  const onlineCount = cameras.filter((c) => c.online).length;
+
+  // Direct browser-friendly HTTP camera URLs (MJPEG/JPEG). RTSP/HLS need a gateway.
+  const directUrl = (() => {
+    if (videoSource !== 'camera' || !cam || cam.isPhone) return '';
+    const raw = String(cam.streamUrl || '').trim();
+    if (!/^https?:\/\//i.test(raw)) return '';
+    if (/\.(mp4|webm|m3u8|rtsp)(\?|#|$)/i.test(raw)) return '';
+    return raw;
+  })();
+  const directMode = Boolean(directUrl);
+  const effectiveLive = directMode ? directLive : hasLiveVideo;
+  const protocolBadge = videoSource === 'pgm' ? 'PGM MASTER' : videoSource === 'webcam' ? 'LOCAL WEBCAM'
+    : directMode ? 'HTTP STREAM' : cam?.isPhone ? 'WEBRTC' : (cam?.protocol || 'WEBRTC');
+
+  const setTransientFlag = useCallback((text, keyType) => {
     setShortcutFeedback(text);
     if (keyType) {
       setActiveKeyHighlight(keyType);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => setActiveKeyHighlight(null), 250);
+      highlightTimerRef.current = setTimeout(() => setActiveKeyHighlight(null), 260);
     }
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
-    feedbackTimerRef.current = setTimeout(() => {
-      setShortcutFeedback(null);
-    }, 1200);
-  };
+    feedbackTimerRef.current = setTimeout(() => setShortcutFeedback(null), 1400);
+  }, []);
 
-  const cam = cameras.find(c => c.id === activeCam) || cameras[0];
+  const applyCameraList = useCallback((list, preferId = null) => {
+    const safeList = Array.isArray(list) ? list : [];
+    camerasRef.current = safeList;
+    setCameras(safeList);
+    setActiveCam((prev) => {
+      if (preferId && safeList.some((c) => c.id === preferId)) return preferId;
+      if (prev && safeList.some((c) => c.id === prev)) return prev;
+      const pick = safeList.find((c) => c.online) || safeList.find((c) => c.isPhone) || safeList[0];
+      return pick?.id || null;
+    });
+  }, []);
 
-  // ── VU meter simulation when audio is unmuted ──
-  useEffect(() => {
-    const iv = setInterval(() => {
-      if (!isMuted && hasLiveVideo) {
-        const l = Math.min(95, Math.max(15, Math.round(50 + (Math.random() - 0.5) * 35)));
-        const r = Math.min(95, Math.max(15, Math.round(50 + (Math.random() - 0.5) * 35)));
-        setVuLevel({ left: l, right: r });
-      } else {
-        setVuLevel({ left: 10, right: 10 });
-      }
-    }, 120);
-    return () => clearInterval(iv);
-  }, [isMuted, hasLiveVideo]);
-
-  // ── Load cameras from server ──
   const loadCameras = useCallback(async () => {
     try {
       const res = await ptzApi.cameras();
-      if (res.cameras && res.cameras.length > 0) {
-        setCameras(res.cameras);
-        if (!activeCamRef.current) {
-          const preferred = res.cameras.find(c => c.online) || res.cameras.find(c => c.isPhone) || res.cameras[0];
-          setActiveCam(preferred.id);
-        }
-      }
+      const list = res.cameras || [];
+      applyCameraList(list);
+      return list;
     } catch (err) {
       console.error('[PTZ] Load cameras error:', err);
+      return [];
+    }
+  }, [applyCameraList]);
+
+  const loadPresets = useCallback(async (camId) => {
+    if (!camId) { setPresets([]); return; }
+    try {
+      const res = await ptzApi.presets(camId);
+      if (activeCamRef.current === camId) setPresets(res.presets || []);
+    } catch (_) {
+      if (activeCamRef.current === camId) setPresets([]);
     }
   }, []);
 
-  // ── Load presets for active camera ──
-  const loadPresets = useCallback(async (camId) => {
-    const id = camId || activeCam;
-    if (!id) return;
-    try {
-      const res = await ptzApi.presets(id);
-      setPresets(res.presets || []);
-    } catch (_) {
-      setPresets([]);
-    }
-  }, [activeCam]);
-
-  useEffect(() => { loadCameras(); }, [loadCameras]);
-
-  useEffect(() => {
-    if (activeCam) {
-      loadPresets(activeCam);
-      const current = cameras.find(c => c.id === activeCam);
-      if (current) {
-        setLocalPTZ({
-          pan: current.pan || 0,
-          tilt: current.tilt || 0,
-          zoom: current.zoom !== undefined ? current.zoom : 50,
-          focus: current.focus !== undefined ? current.focus : 50,
-        });
-        setTelemetry({
-          resolution: current.resolution || '1080p60',
-          fps: current.fps || 30,
-          bitrate: current.bitrate || 4500,
-          battery: current.battery !== undefined ? current.battery : -1,
-          signal: current.signal !== undefined ? current.signal : -1,
-        });
-      }
-    }
-  }, [activeCam, cameras, loadPresets]);
-
-  // ── Cleanup current video connection ──
   const cleanupStream = useCallback(() => {
     if (retryTimerRef.current) {
       clearInterval(retryTimerRef.current);
       retryTimerRef.current = null;
     }
     if (peerConnRef.current) {
-      try { peerConnRef.current.close(); } catch (_) {}
+      closePeer(peerConnRef.current);
       peerConnRef.current = null;
     }
     if (webcamStreamRef.current) {
-      try {
-        webcamStreamRef.current.getTracks().forEach(t => t.stop());
-      } catch (_) {}
+      stopMediaStream(webcamStreamRef.current);
       webcamStreamRef.current = null;
     }
     if (videoRef.current) {
-      videoRef.current.srcObject = null;
+      try { videoRef.current.srcObject = null; } catch (_) {}
     }
     remoteStreamRef.current = null;
     iceQueueRef.current = [];
     setHasLiveVideo(false);
   }, []);
 
-  // ── Helper: Attach stream to video element ──
   const attachLiveStream = useCallback((stream) => {
     if (!stream) return;
     remoteStreamRef.current = stream;
-    if (videoRef.current) {
-      videoRef.current.srcObject = stream;
-      videoRef.current.muted = isMuted;
-      videoRef.current.play().then(() => {
-        setHasLiveVideo(true);
-      }).catch(err => {
-        console.warn('[PTZ] Autoplay error, muting video:', err);
-        if (videoRef.current) {
-          videoRef.current.muted = true;
-          videoRef.current.play().catch(() => {});
-          setHasLiveVideo(true);
-        }
-      });
-    }
-  }, [isMuted]);
+    const el = videoRef.current;
+    if (!el) return;
+    try {
+      if (el.srcObject !== stream) el.srcObject = stream;
+      el.muted = isMutedRef.current;
+      const p = el.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          if (!isMutedRef.current) {
+            isMutedRef.current = true;
+            setIsMuted(true);
+            el.muted = true;
+          }
+          el.play().catch(() => {});
+        });
+      }
+    } catch (_) {}
+  }, []);
 
-  // ── WebRTC connection engine (Camera or PGM) ──
+  useEffect(() => { loadCameras(); }, [loadCameras]);
+
+  // Reset PTZ + telemetry when the selected camera changes (not on list updates).
+  useEffect(() => {
+    if (!activeCam) { setPresets([]); return; }
+    const c = camerasRef.current.find((x) => x.id === activeCam);
+    if (!c) return;
+    const next = {
+      pan: Number(c.pan) || 0,
+      tilt: Number(c.tilt) || 0,
+      zoom: c.zoom ?? 50,
+      focus: c.focus ?? 50,
+    };
+    localPTZRef.current = next;
+    setLocalPTZ(next);
+    setTelemetry({
+      resolution: c.resolution || '',
+      fps: c.fps || 0,
+      bitrate: c.bitrate || 0,
+      battery: c.battery !== undefined ? c.battery : -1,
+      signal: c.signal !== undefined ? c.signal : -1,
+    });
+    setTargetReticle(null);
+    setLastAction(`Source locked · ${c.name}`);
+    loadPresets(activeCam);
+  }, [activeCam, loadPresets]);
+
+  // Live video transport: local webcam, direct HTTP/MJPEG, or WebRTC (camera / PGM relay).
   useEffect(() => {
     cleanupStream();
+    setDirectLive(false);
+    setDirectError(false);
 
-    // 1. Local Webcam Mode
     if (videoSource === 'webcam') {
-      setConnectingMsg('Requesting local camera access...');
+      let cancelled = false;
+      setConnectingMsg('Requesting local webcam access...');
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setConnectingMsg('Webcam access is not available in this browser.');
+        return cleanupStream;
+      }
       navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: true })
-        .then(stream => {
+        .then((stream) => {
+          if (cancelled) { stopMediaStream(stream); return; }
           webcamStreamRef.current = stream;
           attachLiveStream(stream);
           setConnectingMsg('');
         })
-        .catch(err => {
+        .catch((err) => {
+          if (cancelled) return;
           console.error('[PTZ] Local webcam error:', err);
-          setConnectingMsg('Camera access denied or unavailable');
+          setConnectingMsg('Webcam access denied or unavailable.');
         });
+      return () => { cancelled = true; cleanupStream(); };
+    }
+
+    if (directMode) {
+      setConnectingMsg('Opening direct camera stream...');
       return cleanupStream;
     }
 
-    // 2. WebRTC Stream: Camera Feed or PGM Master
     const targetRoom = videoSource === 'pgm' ? 'pgm-master' : (cam?.deviceId ? `camera-${cam.deviceId}` : null);
     const targetStreamId = videoSource === 'pgm' ? 'pgm-master' : cam?.deviceId;
 
-    if (!targetRoom && videoSource === 'camera' && (!cam || !cam.isPhone)) {
-      setConnectingMsg(cam ? `IP Camera: ${cam.ip}:${cam.port} (${cam.protocol})` : 'No camera selected');
+    if (!targetRoom) {
+      setConnectingMsg(videoSource === 'camera' && cam
+        ? `IP camera at ${cam.ip}:${cam.port} · ${cam.protocol}. Add an HTTP/MJPEG stream URL or link a phone camera for live video.`
+        : 'No camera selected. Add an IP camera or open the camera link on a phone.');
       return cleanupStream;
     }
 
-    setConnectingMsg(`Connecting to ${videoSource === 'pgm' ? 'PGM Master' : (cam?.name || 'Camera')}...`);
+    setConnectingMsg(videoSource === 'pgm' ? 'Joining program master relay...' : `Connecting to ${cam?.name || 'camera'}...`);
+    let cancelled = false;
+    let joined = false;
 
-    signalingSocket.connect();
-    signalingSocket.emit('join-room', { roomId: targetRoom });
-    signalingSocket.emit('request-offer', { roomId: targetRoom });
+    const joinSignaling = () => {
+      if (cancelled) return;
+      joined = true;
+      signalingSocket.emit('join-room', { roomId: targetRoom });
+      signalingSocket.emit('request-offer', { roomId: targetRoom });
+    };
+    const handleConnect = () => { joined = false; joinSignaling(); };
+    const handleDisconnect = () => {
+      if (cancelled) return;
+      setHasLiveVideo(false);
+      setConnectingMsg('Signaling interrupted · reconnecting...');
+    };
 
-    // Periodically re-request offer until stream is active
+    signalingSocket.on('connect', handleConnect);
+    signalingSocket.on('disconnect', handleDisconnect);
+    if (signalingSocket.connected) joinSignaling();
+    else signalingSocket.connect();
+
     retryTimerRef.current = setInterval(() => {
-      if (!remoteStreamRef.current || remoteStreamRef.current.getVideoTracks().length === 0) {
-        if (signalingSocket.connected && targetRoom) {
-          signalingSocket.emit('request-offer', { roomId: targetRoom });
-        }
-      }
+      if (cancelled || !signalingSocket.connected) return;
+      const live = remoteStreamRef.current?.getVideoTracks?.().some((t) => t.readyState === 'live');
+      if (!live) signalingSocket.emit('request-offer', { roomId: targetRoom });
     }, 2500);
 
-    // Incoming WebRTC Offer Handler
-    const handleOffer = async ({ fromId, sdp, streamId }) => {
-      if (videoSourceRef.current === 'pgm') {
-        if (streamId && streamId !== 'pgm-master') return;
-      } else if (cam?.deviceId) {
-        if (streamId && streamId !== cam.deviceId && streamId !== `camera-${cam.deviceId}`) return;
-      }
+    const streamMatches = (streamId) => {
+      if (videoSource === 'pgm') return !streamId || streamId === 'pgm-master';
+      if (!cam?.deviceId) return false;
+      return !streamId || streamId === cam.deviceId || streamId === `camera-${cam.deviceId}`;
+    };
 
+    const handleOffer = async ({ fromId, sdp, streamId } = {}) => {
+      if (cancelled || !fromId || !sdp || !streamMatches(streamId)) return;
       try {
-        if (peerConnRef.current) {
-          try { peerConnRef.current.close(); } catch (_) {}
-        }
+        if (peerConnRef.current) closePeer(peerConnRef.current);
+        peerConnRef.current = null;
+        remoteStreamRef.current = null;
+        iceQueueRef.current = [];
+        setHasLiveVideo(false);
 
         const iceConfig = await getIceConfig();
+        if (cancelled) return;
         const pc = new RTCPeerConnection(iceConfig);
         peerConnRef.current = pc;
 
         pc.ontrack = (e) => {
-          const stream = e.streams[0] || new MediaStream();
+          if (peerConnRef.current !== pc) return;
+          const stream = e.streams?.[0] || (remoteStreamRef.current || new MediaStream());
           if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
+          remoteStreamRef.current = stream;
           attachLiveStream(stream);
-
           if (e.track.kind === 'video') {
             e.track.onunmute = () => {
+              if (peerConnRef.current !== pc) return;
               attachLiveStream(stream);
               setHasLiveVideo(true);
             };
+            e.track.onended = () => {
+              if (peerConnRef.current !== pc) return;
+              setHasLiveVideo(false);
+              remoteStreamRef.current = null;
+              setConnectingMsg('Feed ended · reconnecting...');
+            };
           }
         };
-
         pc.onicecandidate = (e) => {
-          if (e.candidate) {
-            signalingSocket.emit('ice-candidate', {
-              targetId: fromId,
-              candidate: e.candidate,
-              streamId: targetStreamId,
-            });
+          if (e.candidate && signalingSocket.connected) {
+            signalingSocket.emit('ice-candidate', { targetId: fromId, candidate: e.candidate, streamId: targetStreamId });
           }
         };
-
         pc.onconnectionstatechange = () => {
+          if (peerConnRef.current !== pc) return;
           if (pc.connectionState === 'connected') {
             setConnectingMsg('');
-          } else if (['failed', 'disconnected'].includes(pc.connectionState)) {
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
             setHasLiveVideo(false);
-            setConnectingMsg('Reconnecting feed...');
+            setConnectingMsg('Feed interrupted · reconnecting...');
+            peerConnRef.current = null;
+            remoteStreamRef.current = null;
+            iceQueueRef.current = [];
+            closePeer(pc);
           }
         };
 
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-
+        if (cancelled || peerConnRef.current !== pc) {
+          if (peerConnRef.current !== pc) closePeer(pc);
+          return;
+        }
         signalingSocket.emit('answer', { targetId: fromId, sdp: pc.localDescription });
-
-        if (iceQueueRef.current.length > 0) {
-          iceQueueRef.current.forEach(c => {
-            pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-          });
-          iceQueueRef.current = [];
+        const queued = iceQueueRef.current;
+        iceQueueRef.current = [];
+        for (const c of queued) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
         }
       } catch (err) {
         console.error('[PTZ] WebRTC setup error:', err);
+        if (!cancelled) {
+          setHasLiveVideo(false);
+          setConnectingMsg('Stream negotiation failed · retrying...');
+        }
       }
     };
 
-    const handleIceCandidate = ({ candidate }) => {
-      if (!candidate) return;
-      if (peerConnRef.current && peerConnRef.current.remoteDescription) {
-        peerConnRef.current.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-      } else {
-        iceQueueRef.current.push(candidate);
-      }
+    const handleIceCandidate = ({ candidate } = {}) => {
+      if (cancelled || !candidate) return;
+      const pc = peerConnRef.current;
+      if (pc && pc.remoteDescription) pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+      else iceQueueRef.current.push(candidate);
     };
 
-    const handlePeerJoined = ({ peerId }) => {
-      signalingSocket.emit('request-offer', { targetId: peerId, roomId: targetRoom });
+    const handlePeerJoined = ({ peerId } = {}) => {
+      if (!cancelled && peerId && signalingSocket.connected) {
+        signalingSocket.emit('request-offer', { targetId: peerId, roomId: targetRoom });
+      }
     };
 
     signalingSocket.on('offer', handleOffer);
@@ -449,1551 +541,1506 @@ export default function PTZControl() {
     signalingSocket.on('peer-joined', handlePeerJoined);
 
     return () => {
+      cancelled = true;
+      signalingSocket.off('connect', handleConnect);
+      signalingSocket.off('disconnect', handleDisconnect);
       signalingSocket.off('offer', handleOffer);
       signalingSocket.off('ice-candidate', handleIceCandidate);
       signalingSocket.off('peer-joined', handlePeerJoined);
+      if (joined && signalingSocket.connected) signalingSocket.emit('leave-room', { roomId: targetRoom });
       cleanupStream();
     };
-  }, [videoSource, cam?.id, cam?.deviceId, cam?.isPhone, cleanupStream, attachLiveStream]);
+  }, [videoSource, cam?.id, cam?.deviceId, directMode, feedRetry, attachLiveStream, cleanupStream]);
 
-  // ── Socket & Tally Listeners ──
+  // VU simulation whenever audio is unmuted on a live feed.
   useEffect(() => {
+    const iv = setInterval(() => {
+      if (!isMuted && effectiveLive) {
+        const l = clamp(Math.round(52 + (Math.random() - 0.5) * 38), 15, 96);
+        const r = clamp(Math.round(52 + (Math.random() - 0.5) * 38), 15, 96);
+        setVuLevel({ left: l, right: r });
+      } else {
+        setVuLevel((prev) => (prev.left === 8 && prev.right === 8 ? prev : { left: 8, right: 8 }));
+      }
+    }, 120);
+    return () => clearInterval(iv);
+  }, [isMuted, effectiveLive]);
+
+  // Production bus: live tally, device heartbeat telemetry and fleet presence.
+  useEffect(() => {
+    if (productionSocket.connected) productionSocket.disconnect();
     productionSocket.connect();
 
     const onHeartbeat = (data) => {
-      if (cam && data.device_id === cam.deviceId) {
-        setTelemetry(prev => ({
-          ...prev,
-          battery: data.battery !== undefined ? data.battery : prev.battery,
-          signal: data.signal !== undefined ? data.signal : prev.signal,
-          fps: data.fps || prev.fps,
-          bitrate: data.bitrate || prev.bitrate,
-          resolution: data.resolution || prev.resolution,
-        }));
-      }
+      if (!data) return;
+      const cur = camerasRef.current.find((c) => c.id === activeCamRef.current);
+      if (!cur?.deviceId || data.device_id !== cur.deviceId) return;
+      setTelemetry((prev) => ({
+        ...prev,
+        battery: data.battery !== undefined ? data.battery : prev.battery,
+        signal: data.signal !== undefined ? data.signal : prev.signal,
+        fps: data.fps || prev.fps,
+        bitrate: data.bitrate || prev.bitrate,
+        resolution: data.resolution || prev.resolution,
+      }));
+      setCameras((prev) => prev.map((c) => (c.id === cur.id ? {
+        ...c,
+        battery: data.battery !== undefined ? data.battery : c.battery,
+        signal: data.signal !== undefined ? data.signal : c.signal,
+      } : c)));
     };
-
-    const onTallyUpdate = ({ pgmId, pvwId }) => {
-      if (!cam) return;
-      if (pgmId === cam.deviceId || pgmId === cam.id) setTally('pgm');
-      else if (pvwId === cam.deviceId || pvwId === cam.id) setTally('pvw');
-      else setTally('off');
+    const onTallyUpdate = (data) => {
+      setTallyRaw({ pgmId: data?.pgmId || null, pvwId: data?.pvwId || null });
     };
-
-    const onDeviceOnline = () => loadCameras();
-    const onDeviceOffline = () => loadCameras();
+    const onDeviceChange = () => { loadCameras(); };
 
     productionSocket.on('device:heartbeat', onHeartbeat);
     productionSocket.on('tally-update', onTallyUpdate);
-    productionSocket.on('device:online', onDeviceOnline);
-    productionSocket.on('device:offline', onDeviceOffline);
+    productionSocket.on('device:online', onDeviceChange);
+    productionSocket.on('device:offline', onDeviceChange);
 
     return () => {
       productionSocket.off('device:heartbeat', onHeartbeat);
       productionSocket.off('tally-update', onTallyUpdate);
-      productionSocket.off('device:online', onDeviceOnline);
-      productionSocket.off('device:offline', onDeviceOffline);
+      productionSocket.off('device:online', onDeviceChange);
+      productionSocket.off('device:offline', onDeviceChange);
     };
-  }, [cam, loadCameras]);
+  }, [loadCameras]);
 
-  // ── PTZ Actions: Pan/Tilt ──
+  // ── PTZ motion & optics ──
   const sendMove = useCallback(async (dpan, dtilt) => {
     const camId = activeCamRef.current;
     if (!camId) return;
-    const spd = speedRef.current;
+    const spd = speedRef.current || 5;
     const current = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
-    const newPan = Math.max(-180, Math.min(180, Math.round((current.pan + dpan * spd) * 10) / 10));
-    const newTilt = Math.max(-90, Math.min(90, Math.round((current.tilt + dtilt * spd) * 10) / 10));
-    localPTZRef.current = { ...current, pan: newPan, tilt: newTilt };
-    setLocalPTZ(prev => ({ ...prev, pan: newPan, tilt: newTilt }));
+    const newPan = clamp(Math.round((current.pan + dpan * spd) * 10) / 10, -180, 180);
+    const newTilt = clamp(Math.round((current.tilt + dtilt * spd) * 10) / 10, -90, 90);
+    const next = { ...current, pan: newPan, tilt: newTilt };
+    localPTZRef.current = next;
+    setLocalPTZ((prev) => ({ ...prev, pan: newPan, tilt: newTilt }));
     setIsMoving(true);
-    setLastAction(`Pan: ${newPan.toFixed(1)}° · Tilt: ${newTilt.toFixed(1)}°`);
-
+    setLastAction(`Pan ${fmtSigned(newPan)} · tilt ${fmtSigned(newTilt)}`);
+    if (movingTimerRef.current) clearTimeout(movingTimerRef.current);
+    movingTimerRef.current = setTimeout(() => setIsMoving(false), 260);
     try {
       await ptzApi.move(camId, newPan, newTilt, spd);
     } catch (err) {
       console.error('[PTZ] Move error:', err);
     }
-
-    setTimeout(() => setIsMoving(false), 250);
   }, []);
 
-  // ── Micro Step Adjustments ──
-  const microStep = (dpan, dtilt) => {
+  const microStep = useCallback((dpan, dtilt) => {
     const camId = activeCamRef.current;
     if (!camId) return;
     const current = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
-    const newPan = Math.max(-180, Math.min(180, Math.round((current.pan + dpan) * 10) / 10));
-    const newTilt = Math.max(-90, Math.min(90, Math.round((current.tilt + dtilt) * 10) / 10));
+    const newPan = clamp(Math.round((current.pan + dpan) * 10) / 10, -180, 180);
+    const newTilt = clamp(Math.round((current.tilt + dtilt) * 10) / 10, -90, 90);
     localPTZRef.current = { ...current, pan: newPan, tilt: newTilt };
-    setLocalPTZ(prev => ({ ...prev, pan: newPan, tilt: newTilt }));
-    setLastAction(`Step Pan: ${newPan.toFixed(1)}° · Tilt: ${newTilt.toFixed(1)}°`);
+    setLocalPTZ((prev) => ({ ...prev, pan: newPan, tilt: newTilt }));
+    setLastAction(`Step ${fmtSigned(dpan)} pan · ${fmtSigned(dtilt)} tilt`);
     ptzApi.move(camId, newPan, newTilt, 1).catch(() => {});
-  };
+  }, []);
 
-  // ── Interactive Tap-to-Point (Click on Video to Center) ──
-  const handleVideoClick = (e) => {
-    if (!videoRef.current) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const clickX = (e.clientX - rect.left) / rect.width;
-    const clickY = (e.clientY - rect.top) / rect.height;
-
-    // Show visual click reticle
-    setTargetReticle({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-    if (reticleTimerRef.current) clearTimeout(reticleTimerRef.current);
-    reticleTimerRef.current = setTimeout(() => setTargetReticle(null), 1000);
-
-    // Vector from center (0.5, 0.5)
-    const dx = clickX - 0.5;
-    const dy = clickY - 0.5;
-
-    // Convert screen offset to degree delta (approx 50° FOV)
-    const dpan = dx * 40;
-    const dtilt = -dy * 30;
-
-    const camId = activeCamRef.current;
-    if (!camId) return;
-    const current = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
-    const newPan = Math.max(-180, Math.min(180, Math.round((current.pan + dpan) * 10) / 10));
-    const newTilt = Math.max(-90, Math.min(90, Math.round((current.tilt + dtilt) * 10) / 10));
-
-    localPTZRef.current = { ...current, pan: newPan, tilt: newTilt };
-    setLocalPTZ(prev => ({ ...prev, pan: newPan, tilt: newTilt }));
-    setLastAction(`Target Vector: P ${newPan.toFixed(1)}° · T ${newTilt.toFixed(1)}°`);
-    setShortcutBadge(`🎯 Target Lock: P ${newPan.toFixed(0)}° T ${newTilt.toFixed(0)}°`);
-    ptzApi.move(camId, newPan, newTilt, speedRef.current).catch(() => {});
-  };
-
-  // ── PTZ Actions: Zoom ──
   const sendZoom = useCallback(async (newZoom) => {
     const camId = activeCamRef.current;
     if (!camId) return;
-    const z = Math.max(0, Math.min(100, Math.round(newZoom)));
+    const z = clamp(Math.round(newZoom), 0, 100);
     localPTZRef.current = { ...localPTZRef.current, zoom: z };
-    setLocalPTZ(prev => ({ ...prev, zoom: z }));
-    setLastAction(`Zoom: ${z}%`);
-    try {
-      await ptzApi.zoom(camId, z);
-    } catch (err) {
-      console.error('[PTZ] Zoom error:', err);
-    }
+    setLocalPTZ((prev) => ({ ...prev, zoom: z }));
+    setLastAction(`Zoom racked to ${z}%`);
+    setIsMoving(true);
+    if (movingTimerRef.current) clearTimeout(movingTimerRef.current);
+    movingTimerRef.current = setTimeout(() => setIsMoving(false), 260);
+    try { await ptzApi.zoom(camId, z); } catch (err) { console.error('[PTZ] Zoom error:', err); }
   }, []);
 
-  // ── PTZ Actions: Focus ──
   const sendFocus = useCallback(async (newFocus) => {
     const camId = activeCamRef.current;
     if (!camId) return;
-    const f = Math.max(0, Math.min(100, Math.round(newFocus)));
+    const f = clamp(Math.round(newFocus), 0, 100);
     localPTZRef.current = { ...localPTZRef.current, focus: f };
-    setLocalPTZ(prev => ({ ...prev, focus: f }));
-    setLastAction(`Focus: ${f}%`);
-    try {
-      await ptzApi.focus(camId, f, autoFocus);
-    } catch (err) {
-      console.error('[PTZ] Focus error:', err);
-    }
-  }, [autoFocus]);
+    setLocalPTZ((prev) => ({ ...prev, focus: f }));
+    setLastAction(`Focus pulled to ${f}%`);
+    try { await ptzApi.focus(camId, f, autoFocusRef.current); } catch (err) { console.error('[PTZ] Focus error:', err); }
+  }, []);
 
-  // ── PTZ Actions: Home ──
   const goHome = useCallback(async () => {
     const camId = activeCamRef.current;
     if (!camId) return;
     localPTZRef.current = { ...localPTZRef.current, pan: 0, tilt: 0, zoom: 50 };
-    setLocalPTZ(prev => ({ ...prev, pan: 0, tilt: 0, zoom: 50 }));
-    setLastAction('Reset Home Position');
-    try {
-      await ptzApi.home(camId);
-    } catch (err) {
-      console.error('[PTZ] Home error:', err);
-    }
-  }, []);
+    setLocalPTZ((prev) => ({ ...prev, pan: 0, tilt: 0, zoom: 50 }));
+    setLastAction('Home position recalled');
+    setTransientFlag('Home position');
+    try { await ptzApi.home(camId); } catch (err) { console.error('[PTZ] Home error:', err); }
+  }, [setTransientFlag]);
 
-  // ── Presets: Recall or Store ──
-  const handlePresetClick = (preset, index) => {
+  const handleVideoClick = useCallback((e) => {
+    if (!effectiveLive) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest('button, a, input, .ptzc-dock, .ptzc-fallback')) return;
     const camId = activeCamRef.current;
-    if (!camId) return;
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (!camId || !rect) return;
+    const x = clamp(e.clientX - rect.left, 0, rect.width);
+    const y = clamp(e.clientY - rect.top, 0, rect.height);
+    setTargetReticle({ x, y });
+    if (reticleTimerRef.current) clearTimeout(reticleTimerRef.current);
+    reticleTimerRef.current = setTimeout(() => setTargetReticle(null), 1000);
+    const dx = x / rect.width - 0.5;
+    const dy = y / rect.height - 0.5;
+    const current = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
+    const newPan = clamp(Math.round((current.pan + dx * 40) * 10) / 10, -180, 180);
+    const newTilt = clamp(Math.round((current.tilt - dy * 30) * 10) / 10, -90, 90);
+    localPTZRef.current = { ...current, pan: newPan, tilt: newTilt };
+    setLocalPTZ((prev) => ({ ...prev, pan: newPan, tilt: newTilt }));
+    setLastAction(`Target vector · pan ${fmtSigned(newPan)} · tilt ${fmtSigned(newTilt)}`);
+    setTransientFlag(`Target lock · P ${fmtDeg(newPan)} T ${fmtDeg(newTilt)}`);
+    ptzApi.move(camId, newPan, newTilt, speedRef.current).catch(() => {});
+  }, [effectiveLive, setTransientFlag]);
 
+  const toggleMute = () => {
+    const next = !isMuted;
+    isMutedRef.current = next;
+    setIsMuted(next);
+    if (videoRef.current) videoRef.current.muted = next;
+    setLastAction(next ? 'Audio muted' : 'Audio live');
+  };
+
+  const takeSnapshot = () => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth) {
+      toast.error('Snapshot needs a live video frame. Direct image streams cannot be captured.', { title: 'Snapshot unavailable' });
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
+      canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height);
+      const safeName = String(cam?.name || 'camera').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'camera';
+      const filename = `ptz-${safeName}-${Date.now()}.png`;
+      const link = document.createElement('a');
+      link.download = filename;
+      link.href = canvas.toDataURL('image/png');
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setLastAction(`Frame grab saved · ${filename}`);
+      setTransientFlag('Frame grab saved');
+      toast.success(filename, { title: 'Snapshot saved' });
+    } catch (err) {
+      console.warn('[PTZ] Snapshot error:', err);
+      toast.error('The browser could not capture this video frame.', { title: 'Snapshot failed' });
+    }
+  };
+
+  const toggleFullscreen = () => {
+    const el = videoContainerRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else if (el.requestFullscreen) {
+      el.requestFullscreen().catch(() => toast.error('Fullscreen is not available in this browser.', { title: 'Fullscreen blocked' }));
+    } else {
+      toast.error('Fullscreen is not available in this browser.', { title: 'Fullscreen blocked' });
+    }
+  };
+
+  const toggleAutoFocus = () => {
+    const next = !autoFocusRef.current;
+    autoFocusRef.current = next;
+    setAutoFocus(next);
+    const camId = activeCamRef.current;
+    if (camId) ptzApi.focus(camId, localPTZRef.current.focus, next).catch(() => {});
+    setLastAction(`Auto focus ${next ? 'on' : 'manual'}`);
+    setTransientFlag(`AF ${next ? 'on' : 'manual'}`);
+  };
+
+  const onePushAf = () => {
+    autoFocusRef.current = true;
+    setAutoFocus(true);
+    const camId = activeCamRef.current;
+    if (camId) ptzApi.focus(camId, localPTZRef.current.focus, true).catch(() => {});
+    setLastAction('One-push AF locked');
+    setTransientFlag('One-push AF locked');
+  };
+
+  // ── Camera fleet actions ──
+  const refreshCameras = async () => {
+    setRefreshing(true);
+    try {
+      const res = await ptzApi.cameras();
+      const list = res.cameras || [];
+      applyCameraList(list);
+      toast.success(`${list.length} camera ${list.length === 1 ? 'unit' : 'units'} synced from the fleet.`, { title: 'Fleet refreshed' });
+    } catch (err) {
+      toast.error(err.message || 'Could not reach the camera fleet API.', { title: 'Refresh failed' });
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const selectCamera = (id) => {
+    if (!id) return;
+    activeCamRef.current = id;
+    setActiveCam(id);
+    setVideoSource('camera');
+  };
+
+  const cycleCamera = useCallback((dir, silent = false) => {
+    const list = camerasRef.current;
+    if (!list || list.length <= 1) return;
+    let idx = list.findIndex((c) => c.id === activeCamRef.current);
+    if (idx < 0) idx = 0;
+    const next = list[(idx + dir + list.length) % list.length];
+    activeCamRef.current = next.id;
+    setActiveCam(next.id);
+    setVideoSource('camera');
+    if (!silent) setTransientFlag(`Switched · ${next.name}`);
+  }, [setTransientFlag]);
+
+  const testConnection = async (camId) => {
+    const c = camerasRef.current.find((x) => x.id === camId);
+    if (!c) return;
+    setConnectionStatus((prev) => ({ ...prev, [camId]: 'testing' }));
+    setLastAction(`Testing ${c.name}...`);
+    try {
+      const res = await ptzApi.testCamera(camId);
+      const online = Boolean(res.online);
+      setConnectionStatus((prev) => ({ ...prev, [camId]: online ? 'online' : 'offline' }));
+      setCameras((prev) => prev.map((x) => (x.id === camId ? { ...x, online } : x)));
+      setLastAction(online ? `${c.name} answered on ${c.ip}:${c.port}` : `${c.name} did not answer`);
+      if (online) toast.success(`${c.name} answered on ${c.ip}:${c.port}.`, { title: 'Camera reachable' });
+      else toast.error(`${c.name} did not answer on the control network.`, { title: 'Camera offline' });
+    } catch (err) {
+      setConnectionStatus((prev) => ({ ...prev, [camId]: 'offline' }));
+      setLastAction(`${c.name} probe failed`);
+      toast.error(err.message || 'The camera probe did not complete.', { title: 'Probe failed' });
+    }
+  };
+
+  const sendPhoneCmd = (cmd) => {
+    const c = camerasRef.current.find((x) => x.id === activeCamRef.current);
+    if (!c?.isPhone || !c.deviceId) return;
+    productionSocket.emit('camera-cmd', { deviceId: c.deviceId, cmd });
+    const labels = { flip: 'Flip lens', torch: 'Torch toggle', mute: 'Mic toggle' };
+    const label = labels[cmd] || cmd;
+    setLastAction(`Phone remote · ${label}`);
+    setTransientFlag(`Phone · ${label}`);
+  };
+
+  const openAddCamera = () => {
+    setAddForm(EMPTY_ADD_FORM);
+    setAddError('');
+    setAddOpen(true);
+  };
+
+  const closeAddCamera = () => {
+    if (adding) return;
+    setAddOpen(false);
+    setAddError('');
+  };
+
+  const addCamera = async () => {
+    if (adding) return;
+    const name = addForm.name.trim();
+    const ip = addForm.ip.trim();
+    if (!name || !ip) { setAddError('Camera name and IP address are required.'); return; }
+    const port = Number(addForm.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setAddError('Port must be a whole number between 1 and 65535.');
+      return;
+    }
+    setAdding(true);
+    setAddError('');
+    try {
+      const res = await ptzApi.addCamera({
+        name,
+        model: addForm.model.trim() || 'IP PTZ Camera',
+        ip,
+        port,
+        protocol: addForm.protocol,
+        streamUrl: addForm.streamUrl.trim(),
+      });
+      const created = res.camera;
+      if (!created) throw new Error('The server did not return the new camera.');
+      const next = [...camerasRef.current, created];
+      camerasRef.current = next;
+      setCameras(next);
+      activeCamRef.current = created.id;
+      setActiveCam(created.id);
+      setVideoSource('camera');
+      setAddOpen(false);
+      setAddForm(EMPTY_ADD_FORM);
+      setLastAction(`Added ${created.name} at ${created.ip}:${created.port}`);
+      toast.success(`"${created.name}" is registered at ${created.ip}:${created.port}.`, { title: 'Camera added' });
+    } catch (err) {
+      const msg = err.message || 'Could not add the camera.';
+      setAddError(msg);
+      toast.error(msg, { title: 'Add camera failed' });
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const removeConfirmedCamera = async () => {
+    const target = confirmCamera;
+    if (!target || removingCamera) return;
+    setRemovingCamera(true);
+    try {
+      await ptzApi.deleteCamera(target.id);
+      const remaining = camerasRef.current.filter((c) => c.id !== target.id);
+      camerasRef.current = remaining;
+      setCameras(remaining);
+      if (activeCamRef.current === target.id) {
+        const next = remaining.find((c) => c.online) || remaining.find((c) => c.isPhone) || remaining[0] || null;
+        activeCamRef.current = next?.id || null;
+        setActiveCam(next?.id || null);
+      }
+      setConnectionStatus((prev) => {
+        const copy = { ...prev };
+        delete copy[target.id];
+        return copy;
+      });
+      setConfirmCamera(null);
+      setLastAction(`Removed ${target.name} from the fleet`);
+      toast.success(`"${target.name}" was removed from the PTZ desk.`, { title: 'Camera removed' });
+    } catch (err) {
+      toast.error(err.message || 'Could not remove the camera.', { title: 'Remove failed' });
+    } finally {
+      setRemovingCamera(false);
+    }
+  };
+
+  // ── Presets / shot matrix ──
+  const toggleStoreMode = () => {
+    const next = !storeModeRef.current;
+    storeModeRef.current = next;
+    setStoreModeActive(next);
+    setLastAction(next ? 'Store mode armed' : 'Store mode disarmed');
+    setTransientFlag(next ? 'Store armed · pick a tile' : 'Store disarmed');
+  };
+
+  const openNewPreset = () => {
+    setPresetModal({
+      mode: 'new',
+      index: presetsRef.current.length,
+      presetId: null,
+      name: `Shot ${presetsRef.current.length + 1}`,
+      error: '',
+    });
+  };
+
+  const handlePresetClick = useCallback((preset, index) => {
+    if (!activeCamRef.current) return;
     if (storeModeRef.current) {
-      // STORE CURRENT POSITION INTO THIS PRESET
-      const cur = localPTZRef.current;
-      const name = prompt('Update Preset Name:', preset?.name || `Preset ${index + 1}`);
-      if (!name) return;
-      ptzApi.savePreset(camId, name, cur.pan, cur.tilt, cur.zoom, cur.focus).then(res => {
-        if (res.preset) {
-          loadPresets(camId);
-          setLastAction(`Stored Preset ${index + 1}: "${name}"`);
-          setShortcutBadge(`💾 Stored Preset ${index + 1}: "${name}"`);
-          setStoreModeActive(false);
-        }
+      setPresetModal({
+        mode: 'store',
+        index,
+        presetId: preset?.id || null,
+        name: preset?.name || `Preset ${index + 1}`,
+        error: '',
       });
       return;
     }
-
     if (!preset) return;
-    localPTZRef.current = {
-      ...localPTZRef.current,
-      pan: preset.pan,
-      tilt: preset.tilt,
-      zoom: preset.zoom,
+    const cur = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
+    const next = {
+      ...cur,
+      pan: preset.pan || 0,
+      tilt: preset.tilt || 0,
+      zoom: preset.zoom !== undefined ? preset.zoom : 50,
       focus: preset.focus !== undefined ? preset.focus : 50,
     };
-    setLocalPTZ({ pan: preset.pan, tilt: preset.tilt, zoom: preset.zoom, focus: preset.focus !== undefined ? preset.focus : 50 });
-    setLastAction(`Recalled preset: "${preset.name}"`);
-    setShortcutBadge(`🎯 Preset ${index + 1}: "${preset.name}"`);
-    ptzApi.recallPreset(camId, preset.id).catch(() => {});
-  };
+    localPTZRef.current = next;
+    setLocalPTZ(next);
+    setLastAction(`Recalled preset · ${preset.name}`);
+    setTransientFlag(`Preset ${index + 1} · ${preset.name}`);
+    ptzApi.recallPreset(activeCamRef.current, preset.id).catch((err) => console.error('[PTZ] Recall preset error:', err));
+  }, [setTransientFlag]);
 
-  const saveNewPreset = async () => {
+  const savePresetFromModal = async () => {
+    const modal = presetModal;
+    if (!modal || savingPreset) return;
     const camId = activeCamRef.current;
     if (!camId) return;
-    const name = prompt('Preset Name:', `Shot ${(presetsRef.current?.length || 0) + 1}`);
-    if (!name) return;
+    const name = (modal.name || '').trim();
+    if (!name) {
+      setPresetModal((p) => (p ? { ...p, error: 'Enter a preset name.' } : p));
+      return;
+    }
+    setSavingPreset(true);
     try {
-      const cur = localPTZRef.current;
-      const res = await ptzApi.savePreset(camId, name, cur.pan, cur.tilt, cur.zoom, cur.focus);
-      if (res.preset) {
-        setPresets(prev => [...prev, res.preset]);
-        setLastAction(`Saved preset: "${name}"`);
-        setShortcutBadge(`💾 Saved Preset "${name}"`);
+      const cur = localPTZRef.current || { pan: 0, tilt: 0, zoom: 50, focus: 50 };
+      const saved = await ptzApi.savePreset(camId, {
+        name,
+        pan: cur.pan,
+        tilt: cur.tilt,
+        zoom: cur.zoom,
+        focus: cur.focus,
+      });
+      const wasStore = modal.mode === 'store';
+      if (wasStore && modal.presetId && modal.presetId !== saved?.preset?.id) {
+        try { await ptzApi.deletePreset(camId, modal.presetId); } catch (_) {}
       }
+      await loadPresets(camId);
+      setPresetModal(null);
+      if (wasStore) {
+        storeModeRef.current = false;
+        setStoreModeActive(false);
+      }
+      setLastAction(`${wasStore ? 'Stored' : 'Saved'} preset · ${name}`);
+      setTransientFlag(`Preset saved · ${name}`);
+      toast.success(
+        wasStore ? `Current position stored as "${name}".` : `"${name}" added to the shot matrix.`,
+        { title: wasStore ? 'Preset stored' : 'Preset saved' }
+      );
     } catch (err) {
-      console.error('[PTZ] Save preset error:', err);
+      const msg = err.message || 'Could not save the preset.';
+      setPresetModal((p) => (p ? { ...p, error: msg } : p));
+      toast.error(msg, { title: 'Preset failed' });
+    } finally {
+      setSavingPreset(false);
     }
   };
 
-  const deletePreset = async (presetId) => {
+  const deleteConfirmedPreset = async () => {
+    const target = confirmPreset;
     const camId = activeCamRef.current;
-    if (!camId) return;
+    if (!target || !camId || deletingPreset) return;
+    setDeletingPreset(true);
     try {
-      await ptzApi.deletePreset(camId, presetId);
-      setPresets(prev => prev.filter(p => p.id !== presetId));
+      await ptzApi.deletePreset(camId, target.id);
+      setPresets((prev) => prev.filter((p) => p.id !== target.id));
+      setConfirmPreset(null);
+      setLastAction(`Deleted preset · ${target.name}`);
+      toast.success(`"${target.name}" was removed from the shot matrix.`, { title: 'Preset deleted' });
     } catch (err) {
-      console.error('[PTZ] Delete preset error:', err);
+      toast.error(err.message || 'Could not delete the preset.', { title: 'Delete failed' });
+    } finally {
+      setDeletingPreset(false);
     }
   };
 
-  // ── Phone Remote Actions ──
-  const sendPhoneCmd = async (cmd) => {
-    if (!activeCam) return;
-    setLastAction(`Phone Action: ${cmd}`);
-    setShortcutBadge(`📱 Command: ${cmd}`);
-    try {
-      await ptzApi.action(activeCam, cmd);
-    } catch (err) {
-      console.error('[PTZ] Phone action error:', err);
-    }
-  };
+  // ── Joystick drag ──
+  const joystickDraggingRef = useRef(false);
+  const joystickLastRef = useRef(0);
 
-  // ── Joystick Handlers ──
-  const handleJoystickStart = (e) => {
-    e.preventDefault();
-    setJoystickActive(true);
-    const rect = joystickAreaRef.current.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 2;
-
-    const onMove = (moveEvt) => {
-      const clientX = moveEvt.touches ? moveEvt.touches[0].clientX : moveEvt.clientX;
-      const clientY = moveEvt.touches ? moveEvt.touches[0].clientY : moveEvt.clientY;
-      const dx = (clientX - centerX) / (rect.width / 2);
-      const dy = (clientY - centerY) / (rect.height / 2);
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const clampedDist = Math.min(1, dist);
-      const angle = Math.atan2(dy, dx);
-      const normX = Math.cos(angle) * clampedDist;
-      const normY = Math.sin(angle) * clampedDist;
-      setJoystickPos({ x: normX, y: normY });
-
-      if (!moveTimerRef.current) {
-        moveTimerRef.current = setTimeout(() => {
-          sendMove(normX * 2, -normY * 2);
-          moveTimerRef.current = null;
-        }, 80);
-      }
-    };
-
-    const onEnd = () => {
-      setJoystickActive(false);
-      setJoystickPos({ x: 0, y: 0 });
-      if (moveTimerRef.current) {
-        clearTimeout(moveTimerRef.current);
-        moveTimerRef.current = null;
-      }
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onEnd);
-      window.removeEventListener('touchmove', onMove);
-      window.removeEventListener('touchend', onEnd);
-    };
-
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onEnd);
-    window.addEventListener('touchmove', onMove);
-    window.addEventListener('touchend', onEnd);
-  };
-
-  // ── Snapshot Capture ──
-  const takeSnapshot = () => {
-    if (!videoRef.current) return;
-    try {
-      const v = videoRef.current;
-      const canvas = document.createElement('canvas');
-      canvas.width = v.videoWidth || 1920;
-      canvas.height = v.videoHeight || 1080;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-      const link = document.createElement('a');
-      link.download = `ptz-snap-${cam?.name || 'camera'}-${Date.now()}.png`;
-      link.href = canvas.toDataURL('image/png');
-      link.click();
-      setLastAction('📸 Snapshot captured');
-      setShortcutBadge('📸 Frame Grab Saved');
-    } catch (err) {
-      console.warn('Snapshot error:', err);
-    }
-  };
-
-  // ── Fullscreen Toggle ──
-  const toggleFullscreen = () => {
-    const el = document.getElementById('ptz-video-container');
+  const applyJoystickFromEvent = useCallback((clientX, clientY) => {
+    const el = joystickAreaRef.current;
     if (!el) return;
-    if (!document.fullscreenElement) {
-      el.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const radius = Math.max(1, Math.min(rect.width, rect.height) / 2 - 22);
+    const nx = clamp((clientX - (rect.left + rect.width / 2)) / radius, -1, 1);
+    const ny = clamp((clientY - (rect.top + rect.height / 2)) / radius, -1, 1);
+    setJoystickPos({ x: nx, y: ny });
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - joystickLastRef.current > 85 && (Math.abs(nx) > 0.08 || Math.abs(ny) > 0.08)) {
+      joystickLastRef.current = now;
+      sendMove(nx * 1.5, -ny * 1.5);
     }
+  }, [sendMove]);
+
+  const startJoystick = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    joystickDraggingRef.current = true;
+    setJoystickActive(true);
+    try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch (_) {}
+    applyJoystickFromEvent(e.clientX, e.clientY);
+  };
+  const moveJoystick = (e) => {
+    if (!joystickDraggingRef.current) return;
+    applyJoystickFromEvent(e.clientX, e.clientY);
+  };
+  const endJoystick = (e) => {
+    if (!joystickDraggingRef.current) return;
+    joystickDraggingRef.current = false;
+    setJoystickActive(false);
+    setJoystickPos({ x: 0, y: 0 });
+    try { e?.currentTarget?.releasePointerCapture?.(e.pointerId); } catch (_) {}
   };
 
-  // ── Test Connection for IP camera ──
-  const testConnection = async (camId) => {
-    setConnectionStatus(prev => ({ ...prev, [camId]: 'testing' }));
-    try {
-      const res = await ptzApi.test(camId);
-      setConnectionStatus(prev => ({ ...prev, [camId]: res.online ? 'online' : 'offline' }));
-      setLastAction(res.online ? `Camera ${camId} online` : `Camera ${camId} offline`);
-    } catch (_) {
-      setConnectionStatus(prev => ({ ...prev, [camId]: 'offline' }));
-    }
-  };
+  // Directional nudge from D-pad (fine = 1° micro step, otherwise speed-scaled).
+  const nudge = useCallback((dpan, dtilt, fine = false) => {
+    if (fine) microStep(dpan, dtilt);
+    else sendMove(dpan, dtilt);
+  }, [microStep, sendMove]);
 
-  // ── Add Camera ──
-  const addCamera = async () => {
-    if (!addForm.name || !addForm.ip) return;
-    try {
-      const res = await ptzApi.addCamera(addForm);
-      if (res.camera) {
-        setCameras(prev => [...prev, res.camera]);
-        setActiveCam(res.camera.id);
-        setShowAddCamera(false);
-        setAddForm({ name: '', model: '', ip: '', port: 80, protocol: 'VISCA', streamUrl: '' });
-      }
-    } catch (err) {
-      alert('Failed to add camera: ' + err.message);
-    }
-  };
-
-  // ── Remove Camera ──
-  const removeCamera = async (camId) => {
-    if (!confirm('Remove this camera?')) return;
-    try {
-      await ptzApi.removeCamera(camId);
-      setCameras(prev => prev.filter(c => c.id !== camId));
-      if (activeCam === camId) {
-        const remaining = cameras.filter(c => c.id !== camId);
-        setActiveCam(remaining.length > 0 ? remaining[0].id : null);
-      }
-    } catch (err) {
-      console.error('[PTZ] Remove error:', err);
-    }
-  };
-
-  // ── Cycle Cameras (Next / Prev) ──
-  const cycleCamera = (dir) => {
-    if (cameras.length <= 1) return;
-    const currentIndex = cameras.findIndex(c => c.id === activeCam);
-    let nextIndex = currentIndex + dir;
-    if (nextIndex < 0) nextIndex = cameras.length - 1;
-    if (nextIndex >= cameras.length) nextIndex = 0;
-    setActiveCam(cameras[nextIndex].id);
-    setVideoSource('camera');
-    setShortcutBadge(`Switched: ${cameras[nextIndex].name}`);
-  };
-
-  // ── Keyboard Shortcuts (Capture Phase) ──
+  // ── Keyboard shortcuts ──
   useEffect(() => {
-    const handleKeyDown = (e) => {
-      const tag = e.target.tagName?.toLowerCase();
-      const isTextInput = tag === 'textarea' || (tag === 'input' && ['text', 'password', 'search', 'email', 'number'].includes(e.target.type));
-      if (isTextInput) return;
+    const isTypingTarget = (el) => {
+      if (!el || !(el instanceof Element)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
 
+    const onKeyDown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (modalOpenRef.current || isTypingTarget(e.target)) return;
+      const code = e.code;
       const key = e.key;
-      const code = e.code || '';
+      const list = presetsRef.current || [];
+      const digitMatch = /^Digit([1-9])$/.exec(code) || /^Numpad([1-9])$/.exec(code);
 
-      // Pan & Tilt: Arrow keys or WASD
-      if (key === 'ArrowUp' || code === 'ArrowUp' || key === 'w' || key === 'W') {
-        e.preventDefault(); e.stopPropagation();
-        sendMove(0, 1);
-        setShortcutBadge('▲ Tilt Up', 'up');
-        return;
-      }
-      if (key === 'ArrowDown' || code === 'ArrowDown' || key === 's' || key === 'S') {
-        e.preventDefault(); e.stopPropagation();
-        sendMove(0, -1);
-        setShortcutBadge('▼ Tilt Down', 'down');
-        return;
-      }
-      if (key === 'ArrowLeft' || code === 'ArrowLeft' || key === 'a' || key === 'A') {
-        e.preventDefault(); e.stopPropagation();
-        sendMove(-1, 0);
-        setShortcutBadge('◄ Pan Left', 'left');
-        return;
-      }
-      if (key === 'ArrowRight' || code === 'ArrowRight' || key === 'd' || key === 'D') {
-        e.preventDefault(); e.stopPropagation();
-        sendMove(1, 0);
-        setShortcutBadge('► Pan Right', 'right');
+      if (digitMatch) {
+        if (!activeCamRef.current) return;
+        const idx = Number(digitMatch[1]) - 1;
+        const preset = list[idx];
+        e.preventDefault();
+        if (preset) handlePresetClick(preset, idx);
+        else setTransientFlag(`Preset ${idx + 1} is empty`);
         return;
       }
 
-      // Zoom In: + / = / NumpadAdd / E
-      if (key === '+' || key === '=' || code === 'NumpadAdd' || code === 'Equal' || key === 'e' || key === 'E') {
-        e.preventDefault(); e.stopPropagation();
-        const currentZ = localPTZRef.current?.zoom !== undefined ? localPTZRef.current.zoom : 50;
-        const nextZ = Math.min(100, currentZ + 5);
-        sendZoom(nextZ);
-        setShortcutBadge(`🔍 Zoom In: ${nextZ}%`, 'zoom-in');
-        return;
-      }
-
-      // Zoom Out: - / _ / NumpadSubtract / Minus / Q
-      if (key === '-' || key === '_' || code === 'NumpadSubtract' || code === 'Minus' || key === 'q' || key === 'Q') {
-        e.preventDefault(); e.stopPropagation();
-        const currentZ = localPTZRef.current?.zoom !== undefined ? localPTZRef.current.zoom : 50;
-        const nextZ = Math.max(0, currentZ - 5);
-        sendZoom(nextZ);
-        setShortcutBadge(`🔎 Zoom Out: ${nextZ}%`, 'zoom-out');
-        return;
-      }
-
-      // Home Position: H or Home
-      if (key === 'h' || key === 'H' || code === 'KeyH' || code === 'Home') {
-        e.preventDefault(); e.stopPropagation();
-        goHome();
-        setShortcutBadge('🏠 Reset Home', 'home');
-        return;
-      }
-
-      // Cycle Cameras: [ or ]
-      if (key === '[') {
-        e.preventDefault(); e.stopPropagation();
-        cycleCamera(-1);
-        return;
-      }
-      if (key === ']') {
-        e.preventDefault(); e.stopPropagation();
-        cycleCamera(1);
-        return;
-      }
-
-      // Presets: 1 to 9
-      let presetNum = null;
-      if (key >= '1' && key <= '9') {
-        presetNum = parseInt(key, 10);
-      } else if (code.startsWith('Numpad') && code.length === 7) {
-        const d = parseInt(code.replace('Numpad', ''), 10);
-        if (d >= 1 && d <= 9) presetNum = d;
-      } else if (code.startsWith('Digit')) {
-        const d = parseInt(code.replace('Digit', ''), 10);
-        if (d >= 1 && d <= 9) presetNum = d;
-      }
-
-      if (presetNum !== null) {
-        e.preventDefault(); e.stopPropagation();
-        const list = presetsRef.current || [];
-        const targetPreset = list[presetNum - 1];
-        if (targetPreset) {
-          handlePresetClick(targetPreset, presetNum - 1);
-        } else {
-          setShortcutBadge(`⚠️ Preset ${presetNum} empty`);
-        }
+      switch (code) {
+        case 'ArrowUp': case 'KeyW':
+          e.preventDefault(); sendMove(0, 1); setTransientFlag('Tilt up', code); break;
+        case 'ArrowDown': case 'KeyS':
+          e.preventDefault(); sendMove(0, -1); setTransientFlag('Tilt down', code); break;
+        case 'ArrowLeft': case 'KeyA':
+          e.preventDefault(); sendMove(-1, 0); setTransientFlag('Pan left', code); break;
+        case 'ArrowRight': case 'KeyD':
+          e.preventDefault(); sendMove(1, 0); setTransientFlag('Pan right', code); break;
+        case 'Equal': case 'NumpadAdd': case 'KeyE':
+          e.preventDefault(); sendZoom((localPTZRef.current?.zoom ?? 50) + 5); setTransientFlag('Zoom in', code); break;
+        case 'Minus': case 'NumpadSubtract': case 'KeyQ':
+          e.preventDefault(); sendZoom((localPTZRef.current?.zoom ?? 50) - 5); setTransientFlag('Zoom out', code); break;
+        case 'KeyH': case 'Home':
+          e.preventDefault(); goHome(); break;
+        case 'BracketLeft':
+          e.preventDefault(); cycleCamera(-1); break;
+        case 'BracketRight':
+          e.preventDefault(); cycleCamera(1); break;
+        default:
+          if (key === '+' || key === '=') {
+            e.preventDefault(); sendZoom((localPTZRef.current?.zoom ?? 50) + 5); setTransientFlag('Zoom in', 'Equal');
+          } else if (key === '-' || key === '_') {
+            e.preventDefault(); sendZoom((localPTZRef.current?.zoom ?? 50) - 5); setTransientFlag('Zoom out', 'Minus');
+          }
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [sendMove, sendZoom, goHome]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sendMove, sendZoom, goHome, cycleCamera, handlePresetClick, setTransientFlag]);
 
-  // Digital pan/zoom preview style calculation
-  const zoomFactor = digitalPTZ ? 1 + (localPTZ.zoom / 100) * 1.5 : 1;
-  const panShiftX = digitalPTZ ? (localPTZ.pan / 180) * 20 : 0;
-  const panShiftY = digitalPTZ ? (-localPTZ.tilt / 90) * 20 : 0;
+  // ── Unmount cleanup: timers, fleet socket ──
+  useEffect(() => () => {
+    [movingTimerRef, feedbackTimerRef, highlightTimerRef, reticleTimerRef, moveTimerRef].forEach((ref) => {
+      if (ref.current) { clearTimeout(ref.current); ref.current = null; }
+    });
+    try { productionSocket.disconnect(); } catch (_) {}
+  }, []);
 
-  const isPhone = cam?.isPhone;
-  const protocolBadge = videoSource === 'pgm' ? 'PGM MASTER' : videoSource === 'webcam' ? 'LOCAL WEBCAM' : (cam?.protocol || 'WebRTC');
+  const dpadKey = (...codes) => (codes.includes(activeKeyHighlight) ? 'is-key' : '');
+  const zoomScale = clamp(1 + (localPTZ.zoom - 50) / 100, 0.6, 1.6);
+  const digitalTransform = digitalPTZ ? {
+    transform: `translate(${(localPTZ.pan / 180) * 9}%, ${(-localPTZ.tilt / 90) * 9}%) scale(${1 + (localPTZ.zoom / 100) * 0.45})`,
+  } : undefined;
+  const showFallback = !effectiveLive;
+  const emptyFleet = cameras.length === 0;
+  const activeIndex = cameras.findIndex((c) => c.id === activeCam);
+  const tallyLabel = tally === 'pgm' ? 'PGM · ON AIR' : tally === 'pvw' ? 'PVW · NEXT' : 'OFF AIR';
+  const fpsReadout = telemetry.fps ? `${Math.round(telemetry.fps)} fps` : (effectiveLive ? 'Live' : 'Standby');
+  const camIndexLabel = activeIndex >= 0 && cameras.length > 0
+    ? `${String(activeIndex + 1).padStart(2, '0')} / ${String(cameras.length).padStart(2, '0')}`
+    : '-- / --';
 
   return (
-    <div className="ptz-page">
-      {/* ── HEADER: Broadcast Desk Master Status Bar ── */}
-      <div className="ptz-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <div style={{
-            width: 36, height: 36, borderRadius: 8, background: 'linear-gradient(135deg, #4f46e5 0%, #3730a3 100%)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem',
-            boxShadow: '0 0 16px rgba(79,70,229,.4)'
-          }}>
-            🎯
-          </div>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800, letterSpacing: '.02em', color: '#fff' }}>
-                BROADCAST PTZ DESK
-              </h2>
-              <span style={{
-                fontSize: '.62rem', fontWeight: 800, padding: '2px 6px', borderRadius: 4,
-                background: 'rgba(99,102,241,.15)', color: '#818cf8', border: '1px solid rgba(99,102,241,.3)',
-                letterSpacing: '.06em', textTransform: 'uppercase',
-              }}>
-                UNIT 01
-              </span>
-              {isMoving && (
-                <span style={{
-                  fontSize: '.62rem', fontWeight: 800, padding: '2px 6px', borderRadius: 4,
-                  background: 'rgba(34,197,94,.2)', color: '#4ade80', border: '1px solid rgba(34,197,94,.4)',
-                  display: 'flex', alignItems: 'center', gap: 4,
-                }}>
-                  <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#4ade80', animation: 'pulse-badge 1s infinite' }} />
-                  TRACKING
-                </span>
-              )}
-            </div>
-            <p style={{ margin: 0, fontSize: '.72rem', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: 2 }}>
-              {lastAction || 'Precision Optical Pan · Tilt · Zoom Gimbal Controller'}
-            </p>
-          </div>
-        </div>
+    <div className="ptzc-page">
+      <PageHeader
+        icon={Focus}
+        title="PTZ"
+        accent="control"
+        description="Robotics desk for pan, tilt, zoom and focus - live camera transport, tally, presets and phone-camera remotes on one bench."
+        meta={
+          <>
+            <StatusBadge tone={cam ? (cam.online ? 'on' : 'neutral') : 'neutral'} pulse={Boolean(cam?.online)}>
+              {cam ? `${cam.online ? 'Online' : 'Offline'} · ${cam.name}` : 'No camera selected'}
+            </StatusBadge>
+            <StatusBadge tone={tally === 'pgm' ? 'live' : tally === 'pvw' ? 'on' : 'neutral'} pulse={tally === 'pgm'} dot={tally !== 'off'}>
+              {tallyLabel}
+            </StatusBadge>
+            <StatusBadge tone="neutral" dot={false}>{onlineCount} of {cameras.length} reachable</StatusBadge>
+            {cam && <StatusBadge tone="accent" dot={false}>{presets.length} {presets.length === 1 ? 'preset' : 'presets'}</StatusBadge>}
+          </>
+        }
+        actions={
+          <>
+            <button type="button" className="pp-cta pp-cta-ghost" onClick={refreshCameras} disabled={refreshing}>
+              {refreshing ? <Loader2 size={15} className="spin" /> : <RefreshCw size={15} />}
+              {refreshing ? 'Syncing...' : 'Refresh fleet'}
+            </button>
+            <button type="button" className="pp-cta" onClick={openAddCamera}>
+              <Plus size={16} /> Add camera
+            </button>
+          </>
+        }
+      />
 
-        {/* Center: Source Selector Segmented Control */}
-        <div style={{
-          display: 'flex', background: 'rgba(0,0,0,.5)', padding: 3, borderRadius: 8,
-          border: '1px solid rgba(255,255,255,.1)'
-        }}>
-          <button
-            className={`btn btn-xs ${videoSource === 'camera' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setVideoSource('camera')}
-            style={{ fontSize: '.72rem', padding: '4px 10px', borderRadius: 6 }}
-            title="Direct Live Camera Feed"
-          >
-            📱 Live Camera
-          </button>
-          <button
-            className={`btn btn-xs ${videoSource === 'pgm' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setVideoSource('pgm')}
-            style={{ fontSize: '.72rem', padding: '4px 10px', borderRadius: 6 }}
-            title="Program Master Switcher Output"
-          >
-            🔴 PGM Master
-          </button>
-          <button
-            className={`btn btn-xs ${videoSource === 'webcam' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setVideoSource('webcam')}
-            style={{ fontSize: '.72rem', padding: '4px 10px', borderRadius: 6 }}
-            title="Local PC Webcam Test"
-          >
-            💻 PC Webcam
-          </button>
-        </div>
-
-        {/* Right: Camera Selector & Tools */}
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <div style={{ display: 'flex', gap: 2 }}>
-            <button className="btn btn-xs btn-outline" onClick={() => cycleCamera(-1)} title="Previous Camera ([)">◀</button>
-            <button className="btn btn-xs btn-outline" onClick={() => cycleCamera(1)} title="Next Camera (])">▶</button>
-          </div>
-
-          <select
-            className="form-input"
-            style={{ width: 180, fontSize: '.78rem', background: '#0f172a' }}
-            value={activeCam || ''}
-            onChange={e => {
-              setActiveCam(e.target.value);
-              setVideoSource('camera');
-              e.target.blur();
-            }}
-          >
-            {cameras.length === 0 && <option value="">No cameras registered</option>}
-            {cameras.map(c => (
-              <option key={c.id} value={c.id}>
-                {c.isPhone ? '📱' : '📹'} {c.name} {c.online ? '(Live)' : ''}
-              </option>
-            ))}
-          </select>
-
-          <button className="btn btn-xs btn-primary" onClick={() => setShowAddCamera(true)} style={{ whiteSpace: 'nowrap' }}>
-            + Add IP Cam
-          </button>
-          <button className="btn btn-xs btn-outline" onClick={loadCameras} title="Refresh Device List">
-            🔄
-          </button>
-        </div>
-      </div>
-
-      <div className="ptz-layout">
-        {/* ══ LEFT PANEL: Camera Fleet Directory ══ */}
-        <div className="ptz-cam-list">
-          <div className="ptz-cam-list-title">
-            <span>📹 Fleet Cameras</span>
-            <span style={{ fontSize: '.65rem', color: 'var(--accent)' }}>{cameras.length} UNITS</span>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', maxHeight: 420 }}>
-            {cameras.map(c => {
-              const isSelected = activeCam === c.id;
-              const isOnline = c.online || (c.isPhone && hasLiveVideo && isSelected);
-              const dotColor = isOnline ? '#4ade80' : '#64748b';
-
+      {/* Fleet strip */}
+      <section className="ptzc-fleet pp-panel" aria-label="PTZ camera fleet">
+        <div className="ptzc-fleet-left">
+          <span className="ptzc-brand"><Focus size={13} /> PTZ DESK</span>
+          <div className="ptzc-chips">
+            {cameras.map((c) => {
+              const isActive = c.id === activeCam;
+              const testing = connectionStatus[c.id] === 'testing';
               return (
-                <div
-                  key={c.id}
-                  className={`ptz-cam-item ${isSelected ? 'active' : ''}`}
-                  onClick={() => { setActiveCam(c.id); setVideoSource('camera'); }}
-                >
-                  <div
-                    className="ptz-cam-dot"
-                    style={{
-                      background: dotColor,
-                      boxShadow: isOnline ? '0 0 10px #4ade80' : 'none'
-                    }}
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="ptz-cam-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span>{c.isPhone ? '📱' : '📹'}</span>
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
-                    </div>
-                    <div className="ptz-cam-model">
-                      {c.model} · {c.protocol}
-                    </div>
-
-                    {/* Gauges (Battery & Signal) */}
-                    {c.isPhone && (
-                      <div style={{ display: 'flex', gap: 8, marginTop: 4, fontSize: '.58rem', color: '#94a3b8' }}>
-                        {c.signal >= 0 && <span>📶 {c.signal}%</span>}
-                        {c.battery >= 0 && (
-                          <span style={{ color: c.battery < 25 ? '#ef4444' : '#4ade80' }}>
-                            🔋 {c.battery}%
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
+                <div key={c.id} className={`ptzc-chip ${isActive ? 'is-active' : ''}`}>
+                  <button
+                    type="button"
+                    className="ptzc-chip-pick"
+                    onClick={() => selectCamera(c.id)}
+                    aria-pressed={isActive}
+                    title={`${c.name} · ${c.isPhone ? 'Phone camera' : `${c.ip || 'IP'}:${c.port || 80} · ${c.protocol || 'IP'}`}`}
+                  >
+                    <span className={`ptzc-chip-dot ${testing ? 'is-testing' : c.online ? 'is-on' : ''}`} />
+                    <span className="ptzc-chip-name">{c.name}</span>
+                    <span className="ptzc-chip-kind">{c.isPhone ? 'PHONE' : (c.protocol || 'IP')}</span>
+                  </button>
                   {!c.isPhone && (
-                    <div style={{ display: 'flex', gap: 3 }}>
-                      <button
-                        className="btn btn-xs btn-ghost"
-                        onClick={(e) => { e.stopPropagation(); testConnection(c.id); }}
-                        title="Ping Camera"
-                        style={{ padding: '2px 5px', fontSize: '.6rem' }}
-                      >
-                        🔌
-                      </button>
-                      <button
-                        className="btn btn-xs btn-ghost"
-                        onClick={(e) => { e.stopPropagation(); removeCamera(c.id); }}
-                        title="Delete"
-                        style={{ padding: '2px 5px', fontSize: '.6rem', color: '#ef4444' }}
-                      >
-                        ✕
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      className="ptzc-chip-del"
+                      onClick={() => setConfirmCamera(c)}
+                      aria-label={`Remove ${c.name}`}
+                      title="Remove camera"
+                    >
+                      <X size={12} />
+                    </button>
                   )}
                 </div>
               );
             })}
-
-            {cameras.length === 0 && (
-              <div style={{ padding: '24px 10px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '.75rem' }}>
-                No cameras discovered.<br/>
-                Connect phone camera or add IP PTZ camera.
-              </div>
-            )}
-          </div>
-
-          {/* Quick Mobile QR Link */}
-          <div style={{ marginTop: 'auto', paddingTop: 10, borderTop: '1px solid rgba(255,255,255,.08)' }}>
-            <div style={{ fontSize: '.68rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: 6 }}>
-              📱 Mobile Studio Setup
-            </div>
-            <a
-              href="/camera"
-              target="_blank"
-              rel="noreferrer"
-              className="btn btn-xs btn-outline"
-              style={{ width: '100%', fontSize: '.68rem', textAlign: 'center', display: 'block', textDecoration: 'none' }}
-            >
-              Open Camera Link ↗
-            </a>
+            {emptyFleet && <span className="ptzc-chip-none">No cameras registered yet</span>}
           </div>
         </div>
+        <div className="ptzc-fleet-right">
+          <span className="ptzc-fleet-count mono">{onlineCount}/{cameras.length} online</span>
+        </div>
+      </section>
 
-        {/* ══ CENTER: Cinema Viewfinder & Industrial Control Deck ══ */}
-        <div className="ptz-center">
-          {/* Cinema Viewfinder Box */}
-          <div className={`ptz-preview ${tally === 'pgm' ? 'tally-pgm' : tally === 'pvw' ? 'tally-pvw' : ''}`} id="ptz-video-container">
-            <div
-              className="ptz-preview-video ptz-corners"
-              onClick={handleVideoClick}
-              style={{ cursor: 'crosshair', overflow: 'hidden' }}
-            >
-              {/* Live Video Feed */}
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted={isMuted}
-                onPlaying={() => setHasLiveVideo(true)}
-                onLoadedMetadata={() => setHasLiveVideo(true)}
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  width: '100%',
-                  height: '100%',
-                  objectFit: videoFit,
-                  display: hasLiveVideo ? 'block' : 'none',
-                  background: '#000',
-                  transform: `scale(${zoomFactor}) translate(${panShiftX}%, ${panShiftY}%)`,
-                  transformOrigin: 'center center',
-                  transition: isMoving ? 'none' : 'transform 0.15s ease-out',
-                }}
-              />
-
-              {/* Click-to-Point Target Reticle Animation */}
-              {targetReticle && (
-                <div style={{
-                  position: 'absolute',
-                  left: targetReticle.x,
-                  top: targetReticle.y,
-                  width: 32,
-                  height: 32,
-                  transform: 'translate(-50%, -50%)',
-                  borderRadius: '50%',
-                  border: '2px solid #22c55e',
-                  boxShadow: '0 0 12px #22c55e',
-                  pointerEvents: 'none',
-                  animation: 'pulse 0.8s ease-out infinite',
-                  zIndex: 40,
-                }}>
-                  <div style={{
-                    position: 'absolute', top: '50%', left: '50%', width: 4, height: 4,
-                    background: '#22c55e', borderRadius: '50%', transform: 'translate(-50%, -50%)'
-                  }} />
-                </div>
-              )}
-
-              {/* Offline / Connecting Broadcast Fallback Screen */}
-              {!hasLiveVideo && (
-                <div style={{
-                  display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-                  gap: 12, padding: 24, textAlign: 'center', zIndex: 2, pointerEvents: 'auto',
-                }}>
-                  <div style={{
-                    width: 70, height: 70, borderRadius: '50%',
-                    background: 'rgba(99,102,241,.15)',
-                    border: '2px solid rgba(99,102,241,.4)',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    fontSize: '2.2rem',
-                    animation: 'pulse 2s infinite',
-                  }}>
-                    {videoSource === 'pgm' ? '🔴' : videoSource === 'webcam' ? '💻' : '📹'}
-                  </div>
-
+      {emptyFleet ? (
+        <Reveal className="ptzc-empty pp-panel" y={8}>
+          <span className="ptzc-empty-icon"><Camera size={22} /></span>
+          <div>
+            <span className="pp-eyebrow">Fleet empty</span>
+            <h2>Add your first PTZ camera</h2>
+            <p>Register an IP robotics head with its control address, or open the camera link on a phone to bring in a live WebRTC feed.</p>
+          </div>
+          <div className="ptzc-empty-actions">
+            <button type="button" className="pp-cta" onClick={openAddCamera}><Plus size={15} /> Add IP camera</button>
+            <a className="pp-cta pp-cta-ghost" href="/camera" target="_blank" rel="noreferrer"><Smartphone size={15} /> Open camera link</a>
+          </div>
+        </Reveal>
+      ) : (
+        <div className="ptzc-grid">
+          <div className="ptzc-main">
+            {/* Live monitor */}
+            <Reveal className="ptzc-monitor pp-panel" y={10}>
+              <div className="ptzc-mon-head">
+                <div className="ptzc-sec-title">
+                  <span className="ptzc-sec-icon"><MonitorPlay size={15} /></span>
                   <div>
-                    <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#f8fafc' }}>
-                      {videoSource === 'pgm' ? 'PGM Master Switcher Relay' : videoSource === 'webcam' ? 'Local PC Webcam' : (cam?.name || 'Selected Camera')}
-                    </div>
-                    <div style={{ fontSize: '.75rem', color: '#94a3b8', marginTop: 4, fontFamily: 'var(--mono)' }}>
-                      {connectingMsg || 'Awaiting live video frames...'}
-                    </div>
+                    <span className="pp-eyebrow">Optics monitor</span>
+                    <h2>Live transport</h2>
                   </div>
-
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center', marginTop: 8 }}>
+                </div>
+                <div className="ptzc-mon-tools">
+                  <Segmented
+                    ariaLabel="Video source"
+                    options={SOURCE_OPTIONS.map(({ id, label }) => ({ value: id, label }))}
+                    value={videoSource}
+                    onChange={(v) => setVideoSource(v)}
+                    size="sm"
+                  />
+                  <div className="ptzc-cycle">
                     <button
-                      className="btn btn-xs btn-primary"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        cleanupStream();
-                        setHasLiveVideo(false);
-                        const targetRoom = videoSource === 'pgm' ? 'pgm-master' : (cam?.deviceId ? `camera-${cam.deviceId}` : null);
-                        if (targetRoom) signalingSocket.emit('request-offer', { roomId: targetRoom });
-                      }}
-                      style={{ fontSize: '.72rem' }}
-                    >
-                      🔄 Reconnect Stream
-                    </button>
-                    {videoSource !== 'pgm' && (
-                      <button
-                        className="btn btn-xs btn-outline"
-                        onClick={(e) => { e.stopPropagation(); setVideoSource('pgm'); }}
-                        style={{ fontSize: '.72rem' }}
-                      >
-                        🔴 View PGM Master
-                      </button>
-                    )}
-                    {videoSource !== 'webcam' && (
-                      <button
-                        className="btn btn-xs btn-outline"
-                        onClick={(e) => { e.stopPropagation(); setVideoSource('webcam'); }}
-                        style={{ fontSize: '.72rem' }}
-                      >
-                        💻 Use PC Webcam
-                      </button>
-                    )}
+                      type="button"
+                      className="pp-icon-btn ptzc-mini-icon"
+                      onClick={() => cycleCamera(-1)}
+                      disabled={cameras.length < 2}
+                      aria-label="Previous camera"
+                      title="Previous camera ( [ )"
+                    ><ChevronLeft size={15} /></button>
+                    <span className="ptzc-cycle-label mono">{camIndexLabel}</span>
+                    <button
+                      type="button"
+                      className="pp-icon-btn ptzc-mini-icon"
+                      onClick={() => cycleCamera(1)}
+                      disabled={cameras.length < 2}
+                      aria-label="Next camera"
+                      title="Next camera ( ] )"
+                    ><ChevronRight size={15} /></button>
                   </div>
-                </div>
-              )}
-
-              {/* Crosshair Overlay */}
-              {showCrosshair && (
-                <div className="ptz-crosshair" />
-              )}
-
-              {/* 3x3 Grid Overlay */}
-              {showGrid && (
-                <div style={{
-                  position: 'absolute', inset: 0, pointerEvents: 'none',
-                  display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gridTemplateRows: '1fr 1fr 1fr',
-                  border: '1px solid rgba(255,255,255,.15)',
-                }}>
-                  {[...Array(9)].map((_, i) => (
-                    <div key={i} style={{ border: '1px solid rgba(255,255,255,.12)' }} />
-                  ))}
-                </div>
-              )}
-
-              {/* 16:9 Safe Area Margins */}
-              {showSafeAreas && (
-                <div style={{
-                  position: 'absolute', inset: '5%', pointerEvents: 'none',
-                  border: '1px dashed rgba(245,158,11,.45)',
-                  borderRadius: 4,
-                }}>
-                  <div style={{
-                    position: 'absolute', inset: '5%',
-                    border: '1px dashed rgba(34,197,94,.4)',
-                  }} />
-                </div>
-              )}
-
-              {/* Artificial Horizon / Compass Leveler HUD */}
-              {showHorizon && (
-                <div style={{
-                  position: 'absolute', top: 52, left: '50%', transform: 'translateX(-50%)',
-                  display: 'flex', flexDirection: 'column', alignItems: 'center', pointerEvents: 'none',
-                }}>
-                  {/* Compass Bar */}
-                  <div style={{
-                    display: 'flex', gap: 16, fontSize: '.58rem', fontFamily: 'var(--mono)',
-                    color: 'rgba(255,255,255,.6)', background: 'rgba(0,0,0,.6)',
-                    padding: '2px 14px', borderRadius: 12, border: '1px solid rgba(255,255,255,.1)',
-                  }}>
-                    <span>W</span>
-                    <span>•</span>
-                    <span style={{ color: '#818cf8', fontWeight: 800 }}>{localPTZ.pan >= 0 ? `+${localPTZ.pan.toFixed(0)}°` : `${localPTZ.pan.toFixed(0)}°`}</span>
-                    <span>•</span>
-                    <span>E</span>
-                  </div>
-
-                  {/* Horizon Pitch Ladder */}
-                  <div style={{
-                    marginTop: 18, width: 80, height: 1, background: 'rgba(34,197,94,.4)',
-                    boxShadow: '0 0 6px rgba(34,197,94,.5)', position: 'relative',
-                  }}>
-                    <div style={{ position: 'absolute', left: 0, top: -4, width: 1, height: 9, background: 'rgba(34,197,94,.6)' }} />
-                    <div style={{ position: 'absolute', right: 0, top: -4, width: 1, height: 9, background: 'rgba(34,197,94,.6)' }} />
-                    <div style={{ position: 'absolute', left: '50%', top: -2, width: 4, height: 4, background: '#22c55e', borderRadius: '50%', transform: 'translateX(-50%)' }} />
-                  </div>
-                </div>
-              )}
-
-              {/* Stereo VU Audio Meters */}
-              {hasLiveVideo && (
-                <div style={{
-                  position: 'absolute', bottom: 56, right: 14,
-                  display: 'flex', gap: 3, alignItems: 'flex-end', height: 40,
-                  background: 'rgba(0,0,0,.75)', padding: '4px 6px', borderRadius: 4,
-                  border: '1px solid rgba(255,255,255,.1)', pointerEvents: 'none',
-                }}>
-                  <div style={{ width: 4, height: '100%', background: 'rgba(255,255,255,.1)', borderRadius: 2, display: 'flex', alignItems: 'flex-end' }}>
-                    <div style={{
-                      width: '100%', height: `${vuLevel.left}%`,
-                      background: vuLevel.left > 85 ? '#ef4444' : vuLevel.left > 70 ? '#f59e0b' : '#22c55e',
-                      borderRadius: 2, transition: 'height .1s ease-out',
-                    }} />
-                  </div>
-                  <div style={{ width: 4, height: '100%', background: 'rgba(255,255,255,.1)', borderRadius: 2, display: 'flex', alignItems: 'flex-end' }}>
-                    <div style={{
-                      width: '100%', height: `${vuLevel.right}%`,
-                      background: vuLevel.right > 85 ? '#ef4444' : vuLevel.right > 70 ? '#f59e0b' : '#22c55e',
-                      borderRadius: 2, transition: 'height .1s ease-out',
-                    }} />
-                  </div>
-                  <span style={{ fontSize: '.5rem', color: '#94a3b8', marginLeft: 2, fontFamily: 'var(--mono)' }}>VU</span>
-                </div>
-              )}
-
-              {/* Active Keyboard Shortcut Feedback Toast */}
-              {shortcutFeedback && (
-                <div style={{
-                  position: 'absolute', top: 50, left: '50%', transform: 'translateX(-50%)',
-                  background: 'rgba(15,23,42,.96)', border: '2px solid #818cf8',
-                  borderRadius: 8, padding: '8px 20px', color: '#fff',
-                  fontSize: '.95rem', fontWeight: 800,
-                  boxShadow: '0 8px 32px rgba(0,0,0,.95), 0 0 20px rgba(99,102,241,.6)',
-                  pointerEvents: 'none', zIndex: 60,
-                  display: 'flex', alignItems: 'center', gap: 8,
-                }}>
-                  <span>⌨️</span>
-                  <span>{shortcutFeedback}</span>
-                </div>
-              )}
-
-              {/* TOP BAR OVERLAYS: Badges, Tally, Battery, Signal */}
-              <div style={{
-                position: 'absolute', top: 12, left: 14, right: 14,
-                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                pointerEvents: 'none', zIndex: 10,
-              }}>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  {/* Tally Badge */}
-                  <span style={{
-                    padding: '3px 9px', borderRadius: 4, fontSize: '.64rem', fontWeight: 900,
-                    background: tally === 'pgm' ? '#ef4444' : tally === 'pvw' ? '#22c55e' : 'rgba(15,23,42,.85)',
-                    color: '#fff',
-                    border: tally === 'pgm' ? '1px solid #dc2626' : tally === 'pvw' ? '1px solid #16a34a' : '1px solid rgba(255,255,255,.2)',
-                    boxShadow: tally === 'pgm' ? '0 0 14px rgba(239,68,68,.7)' : 'none',
-                    letterSpacing: '.04em',
-                  }}>
-                    {tally === 'pgm' ? '🔴 ON AIR (PGM)' : tally === 'pvw' ? '🟢 PREVIEW (PVW)' : 'CAM ACTIVE'}
-                  </span>
-
-                  {/* Protocol Badge */}
-                  <span style={{
-                    padding: '3px 8px', borderRadius: 4, fontSize: '.62rem', fontWeight: 800,
-                    background: 'rgba(15,23,42,.85)', color: '#818cf8',
-                    border: '1px solid rgba(99,102,241,.3)', fontFamily: 'var(--mono)',
-                  }}>
-                    {protocolBadge}
-                  </span>
-
-                  {/* Live Status */}
-                  {hasLiveVideo && (
-                    <span style={{
-                      padding: '3px 8px', borderRadius: 4, fontSize: '.62rem', fontWeight: 800,
-                      background: 'rgba(34,197,94,.2)', color: '#4ade80',
-                      border: '1px solid rgba(34,197,94,.4)',
-                      display: 'flex', alignItems: 'center', gap: 4,
-                    }}>
-                      <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#4ade80', animation: 'pulse-badge 1s infinite' }} />
-                      LIVE FEED
-                    </span>
-                  )}
-                </div>
-
-                {/* Telemetry (Battery / Signal / Resolution / FPS) */}
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', pointerEvents: 'auto' }}>
-                  {telemetry.signal >= 0 && (
-                    <span style={{ background: 'rgba(0,0,0,.75)', padding: '2px 8px', borderRadius: 4, fontSize: '.62rem', color: '#94a3b8' }}>
-                      📶 {telemetry.signal}%
-                    </span>
-                  )}
-                  {telemetry.battery >= 0 && (
-                    <span style={{
-                      background: 'rgba(0,0,0,.75)', padding: '2px 8px', borderRadius: 4, fontSize: '.62rem',
-                      color: telemetry.battery < 20 ? '#ef4444' : '#4ade80',
-                    }}>
-                      🔋 {telemetry.battery}%
-                    </span>
-                  )}
-                  {telemetry.resolution && (
-                    <span style={{ background: 'rgba(0,0,0,.75)', padding: '2px 8px', borderRadius: 4, fontSize: '.62rem', color: '#cbd5e1', fontFamily: 'var(--mono)' }}>
-                      {telemetry.resolution} {telemetry.fps ? `@ ${telemetry.fps}fps` : ''}
-                    </span>
-                  )}
                 </div>
               </div>
 
-              {/* BOTTOM FLOATING TOOLBAR: Telemetry & OSD Dock */}
-              <div style={{
-                position: 'absolute', bottom: 12, left: 14, right: 14,
-                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                zIndex: 20, pointerEvents: 'auto',
-              }} onClick={(e) => e.stopPropagation()}>
-                {/* Telemetry Readout Box */}
-                <div className="ptz-pos-overlay">
-                  <span>PAN: <b>{localPTZ.pan.toFixed(1)}°</b></span>
-                  <span>TILT: <b>{localPTZ.tilt.toFixed(1)}°</b></span>
-                  <span>ZOOM: <b>{localPTZ.zoom}%</b></span>
-                  <span>FOCUS: <b>{autoFocus ? 'AUTO' : `${localPTZ.focus}%`}</b></span>
-                </div>
-
-                {/* OSD Quick Control Dock */}
-                <div style={{
-                  display: 'flex', gap: 4, background: 'rgba(10,15,29,.85)', padding: '3px 6px',
-                  borderRadius: 8, backdropFilter: 'blur(8px)', border: '1px solid rgba(255,255,255,.12)',
-                }}>
-                  <button
-                    className={`btn btn-xs ${!isMuted ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => {
-                      const next = !isMuted;
-                      setIsMuted(next);
-                      if (videoRef.current) videoRef.current.muted = next;
-                    }}
-                    title={isMuted ? 'Unmute Audio' : 'Mute Audio'}
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    {isMuted ? '🔇' : '🔊'}
-                  </button>
-
-                  <button
-                    className={`btn btn-xs ${showCrosshair ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setShowCrosshair(s => !s)}
-                    title="Toggle Reticle Crosshairs"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    🎯
-                  </button>
-
-                  <button
-                    className={`btn btn-xs ${showGrid ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setShowGrid(g => !g)}
-                    title="Toggle 3x3 Grid"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    📐
-                  </button>
-
-                  <button
-                    className={`btn btn-xs ${showSafeAreas ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setShowSafeAreas(s => !s)}
-                    title="Toggle Safe Margins"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    🔲
-                  </button>
-
-                  <button
-                    className={`btn btn-xs ${showHorizon ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setShowHorizon(h => !h)}
-                    title="Toggle Horizon Leveler HUD"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    🧭
-                  </button>
-
-                  <button
-                    className={`btn btn-xs ${digitalPTZ ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setDigitalPTZ(d => !d)}
-                    title="Toggle Digital Pan/Zoom Simulation"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    🔎 Sim
-                  </button>
-
-                  <button
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => setVideoFit(f => f === 'contain' ? 'cover' : 'contain')}
-                    title={`Video Fit: ${videoFit}`}
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    {videoFit === 'contain' ? '↔ Fit' : '↕ Fill'}
-                  </button>
-
-                  <button
-                    className="btn btn-xs btn-ghost"
-                    onClick={takeSnapshot}
-                    title="Frame Grab (Snapshot PNG)"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    📸
-                  </button>
-
-                  <button
-                    className="btn btn-xs btn-ghost"
-                    onClick={toggleFullscreen}
-                    title="Fullscreen Preview"
-                    style={{ padding: '3px 8px', fontSize: '.75rem' }}
-                  >
-                    ⛶
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Master Industrial Control Deck (3 High-Tech Modules) */}
-          <div className="ptz-controls-row">
-            {/* MODULE 1: Dual-Ring Joystick Gimbal */}
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 150 }}>
-              <div style={{ fontSize: '.68rem', fontWeight: 800, color: 'var(--text-muted)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '.05em' }}>
-                🕹️ GIMBAL STICK
-              </div>
-              <div
-                className="ptz-joystick-area"
-                ref={joystickAreaRef}
-                onMouseDown={handleJoystickStart}
-                onTouchStart={handleJoystickStart}
-              >
+              <div ref={videoContainerRef} className="ptzc-stage">
                 <div
-                  className="ptz-joystick-bg"
-                  style={{
-                    borderColor: joystickActive ? 'var(--accent)' : 'rgba(255,255,255,.15)',
-                    boxShadow: joystickActive ? '0 0 20px rgba(99,102,241,.3), inset 0 6px 16px rgba(0,0,0,.8)' : undefined
-                  }}
+                  ref={viewportRef}
+                  className={`ptzc-viewport fit-${videoFit} ${tally === 'pgm' ? 'is-pgm' : tally === 'pvw' ? 'is-pvw' : ''}`}
+                  onClick={handleVideoClick}
                 >
-                  <div className="ptz-joystick-crosshair-h" />
-                  <div className="ptz-joystick-crosshair-v" />
+                  <div className="ptzc-media" style={digitalTransform}>
+                    {!directMode && (
+                      <video ref={videoRef} className="ptzc-video" playsInline autoPlay muted={isMuted} />
+                    )}
+                    {directMode && !directError && (
+                      <img
+                        key={`${directUrl}-${feedRetry}`}
+                        className="ptzc-video ptzc-direct-img"
+                        src={directUrl}
+                        alt={`Direct stream from ${cam?.name || 'camera'}`}
+                        onLoad={() => { setDirectLive(true); setDirectError(false); setConnectingMsg(''); }}
+                        onError={() => {
+                          setDirectLive(false);
+                          setDirectError(true);
+                          setConnectingMsg('Direct HTTP stream unavailable. Check the URL, gateway or MJPEG support.');
+                        }}
+                      />
+                    )}
+                  </div>
 
-                  {/* Compass Degree Ticks */}
-                  <span style={{ position: 'absolute', top: 4, fontSize: '.55rem', color: 'rgba(255,255,255,.3)', fontWeight: 800 }}>N</span>
-                  <span style={{ position: 'absolute', bottom: 4, fontSize: '.55rem', color: 'rgba(255,255,255,.3)', fontWeight: 800 }}>S</span>
-                  <span style={{ position: 'absolute', left: 6, fontSize: '.55rem', color: 'rgba(255,255,255,.3)', fontWeight: 800 }}>W</span>
-                  <span style={{ position: 'absolute', right: 6, fontSize: '.55rem', color: 'rgba(255,255,255,.3)', fontWeight: 800 }}>E</span>
+                  {effectiveLive && showSafeAreas && (
+                    <div className="ptzc-safe" aria-hidden="true">
+                      <span className="ptzc-safe-90" />
+                      <span className="ptzc-safe-80" />
+                      <em>90% action · 80% title</em>
+                    </div>
+                  )}
+                  {effectiveLive && showGrid && (
+                    <div className="ptzc-gridlines" aria-hidden="true"><i /><i /><i /><i /></div>
+                  )}
+                  {effectiveLive && showHorizon && (
+                    <div className="ptzc-horizon" aria-hidden="true"><i /><span /><i /></div>
+                  )}
+                  {effectiveLive && showCrosshair && (
+                    <div className="ptzc-cross" aria-hidden="true"><i /><i /><b /></div>
+                  )}
+                  {targetReticle && (
+                    <div className="ptzc-reticle" style={{ left: targetReticle.x, top: targetReticle.y }} aria-hidden="true">
+                      <Target size={18} />
+                    </div>
+                  )}
 
+                  <div className="ptzc-hud">
+                    <span className={`ptzc-tally ${tally === 'pgm' ? 'is-pgm' : tally === 'pvw' ? 'is-pvw' : ''}`}>
+                      <i />{tallyLabel}
+                    </span>
+                    <span className="ptzc-proto">{protocolBadge}</span>
+                    <span className="ptzc-hud-right">
+                      {shortcutFeedback && <span className="ptzc-flash">{shortcutFeedback}</span>}
+                      <span className={`ptzc-live-chip ${effectiveLive ? 'is-live' : ''}`}>
+                        <i />{effectiveLive ? 'LIVE' : (directError ? 'NO SIGNAL' : 'STANDBY')}
+                      </span>
+                    </span>
+                  </div>
+
+                  {!effectiveLive && (
+                    <div className="ptzc-fallback">
+                      <span className="ptzc-fallback-icon">
+                        {videoSource === 'webcam' ? <Webcam size={22} /> : directError ? <VideoOff size={22} /> : <Camera size={22} />}
+                      </span>
+                      <strong>
+                        {videoSource === 'pgm' ? 'Waiting for program master'
+                          : directError ? 'Direct stream unreachable'
+                            : cam ? (cam.isPhone ? 'Waiting for camera feed' : 'Awaiting live transport')
+                              : 'No camera selected'}
+                      </strong>
+                      <p>{connectingMsg || 'Select a source or add a camera to get started.'}</p>
+                      {directMode && (
+                        <button
+                          type="button"
+                          className="pp-cta ptzc-cta-sm"
+                          onClick={(e) => { e.stopPropagation(); setFeedRetry((n) => n + 1); }}
+                        ><RefreshCw size={13} /> Retry direct stream</button>
+                      )}
+                      {!directMode && videoSource === 'camera' && cam && !cam.isPhone && !directUrl && (
+                        <span className="ptzc-fallback-hint">
+                          <PlugZap size={12} /> Add an HTTP / MJPEG stream URL to this camera for an in-browser preview.
+                        </span>
+                      )}
+                      {cam?.isPhone && videoSource === 'camera' && (
+                        <a
+                          className="pp-cta ptzc-cta-sm"
+                          href={`/camera?deviceId=${encodeURIComponent(cam.deviceId)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                        ><ExternalLink size={13} /> Open camera link</a>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="ptzc-mon-bar">
+                <div className="ptzc-ov-group" role="group" aria-label="Monitor overlays">
+                  <button type="button" className={`ptzc-ov-btn ${showCrosshair ? 'is-on' : ''}`} aria-pressed={showCrosshair} onClick={() => setShowCrosshair((v) => !v)} title="Crosshair overlay">
+                    <Crosshair size={13} /> Crosshair
+                  </button>
+                  <button type="button" className={`ptzc-ov-btn ${showGrid ? 'is-on' : ''}`} aria-pressed={showGrid} onClick={() => setShowGrid((v) => !v)} title="Rule-of-thirds grid">
+                    <Grid3X3 size={13} /> Grid
+                  </button>
+                  <button type="button" className={`ptzc-ov-btn ${showSafeAreas ? 'is-on' : ''}`} aria-pressed={showSafeAreas} onClick={() => setShowSafeAreas((v) => !v)} title="Action and title safe areas">
+                    <Frame size={13} /> Safe areas
+                  </button>
+                  <button type="button" className={`ptzc-ov-btn ${showHorizon ? 'is-on' : ''}`} aria-pressed={showHorizon} onClick={() => setShowHorizon((v) => !v)} title="Horizon level guide">
+                    <Compass size={13} /> Horizon
+                  </button>
+                  <button type="button" className={`ptzc-ov-btn ${digitalPTZ ? 'is-on' : ''}`} aria-pressed={digitalPTZ} onClick={() => setDigitalPTZ((v) => !v)} title="Digital zoom and pan preview">
+                    <ZoomIn size={13} /> Digital PTZ
+                  </button>
+                </div>
+                <div className="ptzc-mon-actions">
+                  <Segmented
+                    ariaLabel="Video fit"
+                    options={[{ value: 'contain', label: 'Fit' }, { value: 'cover', label: 'Fill' }]}
+                    value={videoFit}
+                    onChange={setVideoFit}
+                    size="sm"
+                  />
+                  <button
+                    type="button"
+                    className={`pp-icon-btn ptzc-mini-icon ${!isMuted ? 'is-active' : ''}`}
+                    onClick={toggleMute}
+                    aria-label={isMuted ? 'Unmute monitor audio' : 'Mute monitor audio'}
+                    title={isMuted ? 'Unmute audio' : 'Mute audio'}
+                  >{isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}</button>
+                  <button type="button" className="pp-icon-btn ptzc-mini-icon" onClick={takeSnapshot} aria-label="Save snapshot" title="Save PNG snapshot">
+                    <Camera size={15} />
+                  </button>
+                  <button type="button" className="pp-icon-btn ptzc-mini-icon" onClick={() => setFeedRetry((n) => n + 1)} aria-label="Reconnect video" title="Reconnect video">
+                    <RefreshCw size={15} />
+                  </button>
+                  <button type="button" className="pp-icon-btn ptzc-mini-icon" onClick={toggleFullscreen} aria-label="Fullscreen monitor" title="Fullscreen">
+                    <Maximize2 size={15} />
+                  </button>
+                </div>
+              </div>
+            </Reveal>
+
+            {/* Robotics deck */}
+            <Reveal className="ptzc-deck pp-panel" y={10}>
+              <div className="ptzc-deck-head">
+                <div className="ptzc-sec-title">
+                  <span className="ptzc-sec-icon"><SlidersHorizontal size={15} /></span>
+                  <div>
+                    <span className="pp-eyebrow">Robotics</span>
+                    <h2>Pan · tilt · zoom · focus</h2>
+                  </div>
+                </div>
+                <div className="ptzc-deck-tools">
+                  <span className="ptzc-speed-label mono">Speed</span>
+                  <Segmented
+                    ariaLabel="Motion speed"
+                    options={SPEED_PRESETS.map((s) => ({ value: s.value, label: s.label }))}
+                    value={speed}
+                    onChange={setSpeed}
+                    size="sm"
+                  />
+                  <button
+                    type="button"
+                    className={`ptzc-af-btn ${autoFocus ? 'is-on' : ''}`}
+                    onClick={toggleAutoFocus}
+                    aria-pressed={autoFocus}
+                    title="Toggle auto focus"
+                  ><Aperture size={13} /> AF {autoFocus ? 'on' : 'manual'}</button>
+                  <button type="button" className="pp-cta pp-cta-ghost ptzc-cta-sm" onClick={onePushAf} disabled={!cam}>
+                    <Target size={13} /> One-push AF
+                  </button>
+                  <button type="button" className="pp-cta pp-cta-ghost ptzc-cta-sm" onClick={goHome} disabled={!cam}>
+                    <House size={13} /> Home
+                  </button>
+                </div>
+              </div>
+
+              <div className="ptzc-deck-grid">
+                {/* Joystick */}
+                <div className="ptzc-pad-card">
+                  <div className="ptzc-pad-head">
+                    <span className="pp-eyebrow">Joystick</span>
+                    <span className={`ptzc-move-dot ${joystickActive || isMoving ? 'is-moving' : ''}`}>{isMoving ? 'Moving' : 'Idle'}</span>
+                  </div>
                   <div
-                    className="ptz-joystick-knob"
-                    style={{
-                      transform: `translate(${joystickPos.x * 50}px, ${joystickPos.y * 50}px)`,
-                      background: joystickActive ? 'radial-gradient(circle at 35% 35%, #22c55e 0%, #15803d 70%, #14532d 100%)' : undefined,
-                      boxShadow: joystickActive ? '0 0 20px rgba(34,197,94,.6), 0 4px 14px rgba(0,0,0,.6)' : undefined,
-                    }}
+                    ref={joystickAreaRef}
+                    className={`ptzc-joy ${joystickActive ? 'is-active' : ''} ${!cam ? 'is-disabled' : ''}`}
+                    role="application"
+                    aria-label="Pan and tilt joystick - drag to move the camera"
+                    onPointerDown={cam ? startJoystick : undefined}
+                    onPointerMove={cam ? moveJoystick : undefined}
+                    onPointerUp={endJoystick}
+                    onPointerCancel={endJoystick}
+                    onLostPointerCapture={endJoystick}
                   >
-                    <div className="ptz-joystick-inner" />
+                    <span className="ptzc-joy-axis ptzc-joy-axis-x" aria-hidden="true" />
+                    <span className="ptzc-joy-axis ptzc-joy-axis-y" aria-hidden="true" />
+                    <span className="ptzc-joy-ring" aria-hidden="true" />
+                    <span
+                      className="ptzc-joy-knob"
+                      style={{ transform: `translate(calc(-50% + ${joystickPos.x * 42}px), calc(-50% + ${joystickPos.y * 42}px))` }}
+                      aria-hidden="true"
+                    ><Focus size={15} /></span>
+                  </div>
+                  <div className="ptzc-joy-foot mono">
+                    <span>PAN {fmtSigned(localPTZ.pan)}</span>
+                    <span>TILT {fmtSigned(localPTZ.tilt)}</span>
+                  </div>
+                </div>
+
+                {/* D-pad + micro steppers */}
+                <div className="ptzc-pad-card">
+                  <div className="ptzc-pad-head">
+                    <span className="pp-eyebrow">Directional pad</span>
+                    <span className="ptzc-pad-hint mono">8-way · 1° micro</span>
+                  </div>
+                  <div className="ptzc-dpad-grid">
+                    <button type="button" className={`ptzc-dpad-btn is-diag ${dpadKey('ArrowUp', 'KeyW')}`} onClick={() => nudge(-0.5, 0.5)} aria-label="Pan left and tilt up" title="Up-left">
+                      <ArrowUpLeft size={13} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn ${dpadKey('ArrowUp', 'KeyW')}`} onClick={() => nudge(0, 1)} aria-label="Tilt up" title="Tilt up (W / ↑)">
+                      <ChevronUp size={17} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn is-diag ${dpadKey('ArrowUp', 'KeyW')}`} onClick={() => nudge(0.5, 0.5)} aria-label="Pan right and tilt up" title="Up-right">
+                      <ArrowUpRight size={13} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn ${dpadKey('ArrowLeft', 'KeyA')}`} onClick={() => nudge(-1, 0)} aria-label="Pan left" title="Pan left (A / ←)">
+                      <ChevronLeft size={17} />
+                    </button>
+                    <button type="button" className="ptzc-dpad-home" onClick={goHome} aria-label="Home position" title="Home position (H)">
+                      <House size={15} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn ${dpadKey('ArrowRight', 'KeyD')}`} onClick={() => nudge(1, 0)} aria-label="Pan right" title="Pan right (D / →)">
+                      <ChevronRight size={17} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn is-diag ${dpadKey('ArrowDown', 'KeyS')}`} onClick={() => nudge(-0.5, -0.5)} aria-label="Pan left and tilt down" title="Down-left">
+                      <ArrowDownLeft size={13} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn ${dpadKey('ArrowDown', 'KeyS')}`} onClick={() => nudge(0, -1)} aria-label="Tilt down" title="Tilt down (S / ↓)">
+                      <ChevronDown size={17} />
+                    </button>
+                    <button type="button" className={`ptzc-dpad-btn is-diag ${dpadKey('ArrowDown', 'KeyS')}`} onClick={() => nudge(0.5, -0.5)} aria-label="Pan right and tilt down" title="Down-right">
+                      <ArrowDownRight size={13} />
+                    </button>
+                  </div>
+                  <div className="ptzc-micro" role="group" aria-label="One degree micro steppers">
+                    <button type="button" className="ptzc-micro-btn" onClick={() => microStep(-1, 0)} title="Micro step pan left 1°" aria-label="Micro step pan left one degree">
+                      <ChevronLeft size={12} /><span>1°</span>
+                    </button>
+                    <button type="button" className="ptzc-micro-btn" onClick={() => microStep(1, 0)} title="Micro step pan right 1°" aria-label="Micro step pan right one degree">
+                      <span>1°</span><ChevronRight size={12} />
+                    </button>
+                    <button type="button" className="ptzc-micro-btn" onClick={() => microStep(0, 1)} title="Micro step tilt up 1°" aria-label="Micro step tilt up one degree">
+                      <ChevronUp size={12} /><span>1°</span>
+                    </button>
+                    <button type="button" className="ptzc-micro-btn" onClick={() => microStep(0, -1)} title="Micro step tilt down 1°" aria-label="Micro step tilt down one degree">
+                      <ChevronDown size={12} /><span>1°</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Zoom + focus capsules */}
+                <div className="ptzc-pad-card ptzc-optics">
+                  <div className="ptzc-pad-head">
+                    <span className="pp-eyebrow">Optics</span>
+                    <span className="ptzc-pad-hint mono">{autoFocus ? 'AF tracking' : 'Manual focus'}</span>
+                  </div>
+                  <CapsuleSlider
+                    label="Zoom"
+                    icon={ZoomIn}
+                    value={localPTZ.zoom}
+                    min={0}
+                    max={100}
+                    step={1}
+                    displayValue={`${Math.round(localPTZ.zoom)}%`}
+                    onChange={sendZoom}
+                    onNudge={(d) => sendZoom((localPTZRef.current?.zoom ?? 50) + d)}
+                    onReset={() => sendZoom(50)}
+                    disabled={!cam}
+                  />
+                  <CapsuleSlider
+                    label="Focus"
+                    icon={Focus}
+                    value={localPTZ.focus}
+                    min={0}
+                    max={100}
+                    step={1}
+                    displayValue={`${Math.round(localPTZ.focus)}%`}
+                    onChange={sendFocus}
+                    onNudge={(d) => sendFocus((localPTZRef.current?.focus ?? 50) + d)}
+                    onReset={() => sendFocus(50)}
+                    disabled={!cam}
+                  />
+                  <div className="ptzc-optics-foot">
+                    <span className="mono"><ZoomOut size={12} /> wide</span>
+                    <span className="ptzc-optics-bar" aria-hidden="true"><i style={{ width: `${clamp(localPTZ.zoom, 0, 100)}%` }} /></span>
+                    <span className="mono">tele <ZoomIn size={12} /></span>
+                  </div>
+                  <div className="ptzc-optics-keys">
+                    <span><Kbd>+</Kbd> in</span>
+                    <span><Kbd>−</Kbd> out</span>
+                    <span><Kbd>Q</Kbd> / <Kbd>E</Kbd> rack</span>
                   </div>
                 </div>
               </div>
-              <div style={{ fontSize: '.62rem', color: 'var(--text-muted)', textAlign: 'center', marginTop: 6, fontFamily: 'var(--mono)' }}>
-                {joystickActive ? `X:${(joystickPos.x).toFixed(2)} Y:${(-joystickPos.y).toFixed(2)}` : 'Drag to steer'}
-              </div>
-            </div>
 
-            {/* MODULE 2: 8-Way Tactile D-Pad & Micro-Steppers */}
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 150 }}>
-              <div style={{ fontSize: '.68rem', fontWeight: 800, color: 'var(--text-muted)', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '.05em' }}>
-                🧭 D-PAD & STEPPERS
+              <div className="ptzc-deck-foot">
+                <div className="ptzc-readouts">
+                  <span className="ptzc-readout"><em>PAN</em><b className="mono">{fmtSigned(localPTZ.pan)}</b></span>
+                  <span className="ptzc-readout"><em>TILT</em><b className="mono">{fmtSigned(localPTZ.tilt)}</b></span>
+                  <span className="ptzc-readout"><em>ZOOM</em><b className="mono">{Math.round(localPTZ.zoom)}%</b></span>
+                  <span className="ptzc-readout"><em>FOCUS</em><b className="mono">{Math.round(localPTZ.focus)}%</b></span>
+                </div>
+                <span className="ptzc-lastaction"><Activity size={12} /> {lastAction || 'Desk ready'}</span>
               </div>
-              <div className="ptz-dpad">
-                <button
-                  className="ptz-dpad-btn ptz-dpad-up"
-                  style={{
-                    background: activeKeyHighlight === 'up' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'up' ? '#fff' : undefined,
-                    transform: activeKeyHighlight === 'up' ? 'scale(0.92)' : undefined,
-                  }}
-                  onMouseDown={() => sendMove(0, 1)}
-                  title="Tilt Up (↑ or W)"
-                >▲</button>
-                <button
-                  className="ptz-dpad-btn ptz-dpad-left"
-                  style={{
-                    background: activeKeyHighlight === 'left' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'left' ? '#fff' : undefined,
-                    transform: activeKeyHighlight === 'left' ? 'scale(0.92)' : undefined,
-                  }}
-                  onMouseDown={() => sendMove(-1, 0)}
-                  title="Pan Left (← or A)"
-                >◄</button>
-                <button
-                  className="ptz-dpad-btn ptz-dpad-center"
-                  style={{
-                    background: activeKeyHighlight === 'home' ? '#22c55e' : undefined,
-                    color: activeKeyHighlight === 'home' ? '#fff' : undefined,
-                    transform: activeKeyHighlight === 'home' ? 'scale(0.92)' : undefined,
-                  }}
-                  onClick={goHome}
-                  title="Home Position (H)"
-                >⌂</button>
-                <button
-                  className="ptz-dpad-btn ptz-dpad-right"
-                  style={{
-                    background: activeKeyHighlight === 'right' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'right' ? '#fff' : undefined,
-                    transform: activeKeyHighlight === 'right' ? 'scale(0.92)' : undefined,
-                  }}
-                  onMouseDown={() => sendMove(1, 0)}
-                  title="Pan Right (→ or D)"
-                >►</button>
-                <button
-                  className="ptz-dpad-btn ptz-dpad-down"
-                  style={{
-                    background: activeKeyHighlight === 'down' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'down' ? '#fff' : undefined,
-                    transform: activeKeyHighlight === 'down' ? 'scale(0.92)' : undefined,
-                  }}
-                  onMouseDown={() => sendMove(0, -1)}
-                  title="Tilt Down (↓ or S)"
-                >▼</button>
-              </div>
+            </Reveal>
 
-              {/* Micro Stepper Triggers (1° micro moves) */}
-              <div style={{ display: 'flex', gap: 3, marginTop: 2 }}>
-                <button className="btn btn-xs btn-outline" onClick={() => microStep(-1, 0)} title="Step Left 1°" style={{ padding: '2px 5px', fontSize: '.62rem' }}>◄1°</button>
-                <button className="btn btn-xs btn-outline" onClick={() => microStep(0, 1)} title="Step Up 1°" style={{ padding: '2px 5px', fontSize: '.62rem' }}>▲1°</button>
-                <button className="btn btn-xs btn-outline" onClick={() => microStep(0, -1)} title="Step Down 1°" style={{ padding: '2px 5px', fontSize: '.62rem' }}>▼1°</button>
-                <button className="btn btn-xs btn-outline" onClick={() => microStep(1, 0)} title="Step Right 1°" style={{ padding: '2px 5px', fontSize: '.62rem' }}>1°►</button>
+            {/* Shot matrix */}
+            <Reveal className="ptzc-presets pp-panel" y={10}>
+              <div className="ptzc-sec-head">
+                <div className="ptzc-sec-title">
+                  <span className="ptzc-sec-icon"><Save size={15} /></span>
+                  <div>
+                    <span className="pp-eyebrow">Framing library</span>
+                    <h2>Shot matrix</h2>
+                  </div>
+                </div>
+                <div className="ptzc-preset-tools">
+                  <button
+                    type="button"
+                    className={`ptzc-arm-btn ${storeModeActive ? 'is-on' : ''}`}
+                    aria-pressed={storeModeActive}
+                    onClick={toggleStoreMode}
+                    disabled={!cam}
+                    title="Arm store mode, then pick a slot to overwrite with the current framing"
+                  ><Save size={13} /> {storeModeActive ? 'Store armed' : 'Store mode'}</button>
+                  <button type="button" className="pp-cta ptzc-cta-sm" onClick={openNewPreset} disabled={!cam}>
+                    <Plus size={13} /> Save current shot
+                  </button>
+                </div>
               </div>
-
-              {/* Mobile Phone Remote Tools */}
-              {isPhone && (
-                <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
-                  <button className="btn btn-xs btn-outline" onClick={() => sendPhoneCmd('flip')} title="Flip Camera Lens">
-                    🔄 Flip
-                  </button>
-                  <button className="btn btn-xs btn-outline" onClick={() => sendPhoneCmd('torch')} title="Toggle Torch Light">
-                    🔦 Torch
-                  </button>
-                  <button className="btn btn-xs btn-outline" onClick={() => sendPhoneCmd('mute')} title="Toggle Mic">
-                    🔇 Mic
-                  </button>
+              {storeModeActive && (
+                <div className="ptzc-arm-note">
+                  <Info size={13} />
+                  <span>Store mode armed - pick a slot to capture the current pan, tilt, zoom and focus.</span>
+                  <button type="button" onClick={toggleStoreMode}>Disarm</button>
                 </div>
               )}
-            </div>
-
-            {/* MODULE 3: Precision Optics & Speed Control */}
-            <div className="ptz-sliders">
-              <div style={{ fontSize: '.68rem', fontWeight: 800, color: 'var(--text-muted)', marginBottom: 2, textTransform: 'uppercase', letterSpacing: '.05em' }}>
-                🔍 OPTICS & ZOOM RACK
-              </div>
-
-              {/* Zoom Controls with Tactile Capsule Slider */}
-              <TactileCapsuleSlider
-                label="Zoom Level"
-                icon="🔍"
-                value={localPTZ.zoom}
-                min={0}
-                max={100}
-                unit="%"
-                onChange={val => sendZoom(val)}
-                onNudge={delta => sendZoom((localPTZRef.current?.zoom || 50) + delta)}
-                onReset={() => sendZoom(50)}
-              />
-              <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                <button
-                  className="btn btn-xs btn-outline"
-                  style={{
-                    flex: 1,
-                    background: activeKeyHighlight === 'zoom-out' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'zoom-out' ? '#fff' : undefined,
-                    fontWeight: 700,
-                  }}
-                  onClick={() => sendZoom((localPTZRef.current?.zoom || 50) - 10)}
-                  title="Zoom Out (− or Q)"
-                >
-                  🔎 Wide (Z−)
-                </button>
-                <button
-                  className="btn btn-xs btn-outline"
-                  style={{
-                    flex: 1,
-                    background: activeKeyHighlight === 'zoom-in' ? 'var(--accent)' : undefined,
-                    color: activeKeyHighlight === 'zoom-in' ? '#fff' : undefined,
-                    fontWeight: 700,
-                  }}
-                  onClick={() => sendZoom((localPTZRef.current?.zoom || 50) + 10)}
-                  title="Zoom In (+ or E)"
-                >
-                  🔍 Tele (Z+)
-                </button>
-              </div>
-
-              {/* Focus Controls with Tactile Capsule Slider */}
-              <div style={{ marginTop: 6 }}>
-                <TactileCapsuleSlider
-                  label="Optics Focus"
-                  icon="🎯"
-                  value={localPTZ.focus}
-                  min={0}
-                  max={100}
-                  unit="%"
-                  disabled={autoFocus}
-                  displayValue={autoFocus ? 'AUTO AF' : `${localPTZ.focus}%`}
-                  onChange={val => sendFocus(val)}
-                  onNudge={delta => sendFocus((localPTZRef.current?.focus || 50) + delta)}
-                  onReset={() => sendFocus(50)}
-                />
-              </div>
-              <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                <button
-                  className={`btn btn-xs ${autoFocus ? 'btn-primary' : 'btn-outline'}`}
-                  onClick={() => {
-                    const next = !autoFocus;
-                    setAutoFocus(next);
-                    if (activeCam) ptzApi.focus(activeCam, localPTZ.focus, next).catch(() => {});
-                  }}
-                  style={{ flex: 1, fontSize: '.68rem', fontWeight: 700 }}
-                >
-                  {autoFocus ? '✓ AF Active' : 'Manual Focus'}
-                </button>
-                <button
-                  className="btn btn-xs btn-outline"
-                  onClick={() => {
-                    setAutoFocus(true);
-                    if (activeCam) ptzApi.focus(activeCam, localPTZ.focus, true).catch(() => {});
-                    setShortcutBadge('🎯 One-Push AF Locked');
-                  }}
-                  style={{ flex: 1, fontSize: '.68rem' }}
-                >
-                  One-Push AF
-                </button>
-              </div>
-
-              {/* Speed Multiplier Segmented Selector */}
-              <div style={{ marginTop: 4 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <span style={{ fontSize: '.68rem', fontWeight: 700, color: 'var(--text-muted)' }}>⚡ Slew Speed:</span>
-                  <span style={{ fontSize: '.68rem', fontWeight: 800, color: 'var(--accent)', fontFamily: 'var(--mono)' }}>{speed}x</span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
-                  {SPEED_PRESETS.map(sp => (
-                    <button
-                      key={sp.value}
-                      className={`btn btn-xs ${speed === sp.value ? 'btn-primary' : 'btn-outline'}`}
-                      onClick={() => setSpeed(sp.value)}
-                      style={{ fontSize: '.62rem', padding: '3px 2px' }}
-                    >
-                      {sp.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* ══ RIGHT PANEL: Studio Preset Matrix (Launchpad Deck) ══ */}
-        <div className="ptz-presets">
-          <div className="ptz-presets-header">
-            <div>
-              <span style={{ fontWeight: 800, fontSize: '.82rem', color: '#fff' }}>🎯 PRESET MATRIX</span>
-              <div style={{ fontSize: '.62rem', color: 'var(--text-muted)' }}>
-                {storeModeActive ? '🔴 CLICK TILE TO STORE POSITION' : 'Instant 1-Click Shot Recall'}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <button
-                className={`btn btn-xs ${storeModeActive ? 'btn-danger' : 'btn-outline'}`}
-                onClick={() => setStoreModeActive(s => !s)}
-                style={{
-                  fontSize: '.65rem', fontWeight: 800,
-                  boxShadow: storeModeActive ? '0 0 12px rgba(239,68,68,.7)' : 'none',
-                  animation: storeModeActive ? 'pulse-badge 1s infinite' : 'none',
-                }}
-                title="Toggle Store Mode to save current position to a tile"
-              >
-                {storeModeActive ? '🔴 STORE ON' : '💾 Store'}
-              </button>
-              <button className="btn btn-xs btn-primary" onClick={saveNewPreset} title="Add New Named Preset">
-                + New
-              </button>
-            </div>
-          </div>
-
-          {/* Preset Matrix Grid (Launchpad Style) */}
-          <div className="ptz-preset-list">
-            {presets.length === 0 && (
-              <div style={{ color: 'var(--text-muted)', fontSize: '.72rem', textAlign: 'center', padding: '24px 0' }}>
-                No presets defined.<br/>
-                Position camera and click "+ New" or "💾 Store".
-              </div>
-            )}
-            {presets.map((p, i) => {
-              const isHighlighted = activeKeyHighlight === `preset-${i + 1}`;
-
-              return (
-                <div key={p.id || i} className="ptz-preset-item">
-                  <button
-                    className="ptz-preset-btn"
-                    onClick={() => handlePresetClick(p, i)}
-                    style={{
-                      background: isHighlighted ? 'rgba(99,102,241,.3)' : storeModeActive ? 'rgba(239,68,68,.1)' : undefined,
-                      borderColor: isHighlighted ? 'var(--accent)' : storeModeActive ? 'rgba(239,68,68,.4)' : undefined,
-                      transform: isHighlighted ? 'scale(0.98)' : undefined,
-                    }}
-                  >
+              <div className="ptzc-preset-grid">
+                {Array.from({ length: Math.max(9, presets.length) }, (_, i) => {
+                  const preset = presets[i] || null;
+                  return (
                     <div
-                      className="ptz-preset-num"
-                      style={{
-                        background: storeModeActive ? '#ef4444' : undefined,
-                        boxShadow: isHighlighted ? '0 0 12px var(--accent)' : undefined
-                      }}
+                      key={preset?.id || `slot-${i}`}
+                      className={`ptzc-preset ${preset ? '' : 'is-empty'} ${storeModeActive ? 'is-arming' : ''}`}
                     >
-                      {i + 1}
+                      <button
+                        type="button"
+                        className="ptzc-preset-main"
+                        onClick={() => handlePresetClick(preset, i)}
+                        disabled={!cam || (!preset && !storeModeActive)}
+                        aria-label={preset
+                          ? (storeModeActive ? `Overwrite slot ${i + 1} with current framing` : `Recall ${preset.name}`)
+                          : `Store current framing in slot ${i + 1}`}
+                      >
+                        <span className="ptzc-preset-top">
+                          <span className="ptzc-preset-slot mono">{String(i + 1).padStart(2, '0')}</span>
+                          <span className="ptzc-preset-tag mono">
+                            {preset ? (storeModeActive ? 'OVERWRITE' : 'RECALL') : (storeModeActive ? 'STORE' : 'EMPTY')}
+                          </span>
+                        </span>
+                        <span className="ptzc-preset-name">{preset ? preset.name : 'Empty slot'}</span>
+                        <span className="ptzc-preset-meta mono">
+                          {preset
+                            ? `P ${fmtDeg(preset.pan)} · T ${fmtDeg(preset.tilt)} · Z ${Math.round(preset.zoom ?? 50)}`
+                            : (storeModeActive ? 'Click to store current framing' : 'Arm store mode to fill')}
+                        </span>
+                      </button>
+                      {preset && (
+                        <button
+                          type="button"
+                          className="ptzc-preset-del"
+                          onClick={() => setConfirmPreset(preset)}
+                          aria-label={`Delete preset ${preset.name}`}
+                          title="Delete preset"
+                        ><Trash2 size={12} /></button>
+                      )}
                     </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="ptz-preset-name">{p.name}</div>
-                      <div className="ptz-preset-vals">
-                        P:{p.pan?.toFixed(0)}° T:{p.tilt?.toFixed(0)}° Z:{p.zoom}%
+                  );
+                })}
+              </div>
+              <p className="pp-hint ptzc-preset-hint">
+                {storeModeActive
+                  ? 'Pick any slot - the current pan, tilt, zoom and focus are written to it.'
+                  : 'Click a tile to cue the remembered framing. Keys 1–9 recall the first nine slots.'}
+              </p>
+            </Reveal>
+          </div>
+
+          <aside className="ptzc-side">
+            {/* Camera inspector */}
+            <Reveal className="ptzc-side-card pp-panel ptzc-inspector" y={10}>
+              <div className="ptzc-card-head">
+                <div className="ptzc-sec-title">
+                  <span className="ptzc-sec-icon"><Camera size={15} /></span>
+                  <div>
+                    <span className="pp-eyebrow">Inspector</span>
+                    <h2>{cam ? cam.name : 'No camera selected'}</h2>
+                  </div>
+                </div>
+                {cam && (
+                  <StatusBadge tone={cam.online ? 'on' : 'neutral'} pulse={cam.online}>
+                    {cam.online ? 'Online' : 'Offline'}
+                  </StatusBadge>
+                )}
+              </div>
+
+              {cam ? (
+                <>
+                  <dl className="ptzc-facts">
+                    <div>
+                      <dt>Model</dt>
+                      <dd>{cam.model || (cam.isPhone ? 'Phone / Studio Camera' : 'IP PTZ Camera')}</dd>
+                    </div>
+                    <div>
+                      <dt>Transport</dt>
+                      <dd className="mono">
+                        {cam.isPhone ? 'WebRTC · phone link' : directMode ? 'HTTP · direct image' : `${cam.protocol || 'VISCA'} · WebRTC`}
+                      </dd>
+                    </div>
+                    {!cam.isPhone && (
+                      <div>
+                        <dt>Address</dt>
+                        <dd className="mono">{cam.ip}:{cam.port}</dd>
                       </div>
+                    )}
+                    {cam.isPhone && (
+                      <div>
+                        <dt>Device</dt>
+                        <dd className="mono">{cam.deviceId ? `${String(cam.deviceId).slice(0, 8)}…` : '—'}</dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt>Tally</dt>
+                      <dd>
+                        <span className={`ptzc-mini-tally ${tally === 'pgm' ? 'is-pgm' : tally === 'pvw' ? 'is-pvw' : ''}`}>{tallyLabel}</span>
+                      </dd>
                     </div>
-                  </button>
-                  <button
-                    className="btn btn-xs btn-ghost"
-                    style={{ color: '#ef4444', padding: '4px 6px' }}
-                    onClick={() => deletePreset(p.id)}
-                    title="Delete Preset"
-                  >
-                    ✕
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+                  </dl>
 
-          {/* Quick Actions Bar */}
-          <div style={{ borderTop: '1px solid rgba(255,255,255,.08)', paddingTop: 10, marginTop: 'auto' }}>
-            <div style={{ fontSize: '.7rem', fontWeight: 800, color: 'var(--text-muted)', marginBottom: 6 }}>
-              QUICK COMMANDS
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              <button className="btn btn-xs btn-outline" onClick={goHome} style={{ fontSize: '.68rem' }}>🏠 Reset Home</button>
-              <button className="btn btn-xs btn-outline" onClick={() => sendZoom(100)} style={{ fontSize: '.68rem' }}>🔍 Max Tele</button>
-              <button className="btn btn-xs btn-outline" onClick={() => sendZoom(0)} style={{ fontSize: '.68rem' }}>🔎 Full Wide</button>
-              <button
-                className="btn btn-xs btn-outline"
-                onClick={() => {
-                  const next = !autoFocus;
-                  setAutoFocus(next);
-                  if (activeCam) ptzApi.focus(activeCam, localPTZ.focus, next).catch(() => {});
-                }}
-                style={{ fontSize: '.68rem' }}
-              >
-                🎯 AF {autoFocus ? 'Off' : 'On'}
-              </button>
-            </div>
-          </div>
+                  <div className="ptzc-card-actions">
+                    <button
+                      type="button"
+                      className="pp-cta pp-cta-ghost ptzc-cta-sm"
+                      onClick={() => testConnection(cam.id)}
+                      disabled={connectionStatus[cam.id] === 'testing'}
+                    >
+                      {connectionStatus[cam.id] === 'testing'
+                        ? <Loader2 size={13} className="spin" />
+                        : <PlugZap size={13} />}
+                      {connectionStatus[cam.id] === 'testing' ? 'Testing...' : 'Test link'}
+                    </button>
+                    {cam.isPhone && (
+                      <a
+                        className="pp-cta pp-cta-ghost ptzc-cta-sm"
+                        href={`/camera?deviceId=${encodeURIComponent(cam.deviceId)}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      ><ExternalLink size={13} /> Camera link</a>
+                    )}
+                    {!cam.isPhone && (
+                      <button type="button" className="pp-cta pp-cta-danger ptzc-cta-sm" onClick={() => setConfirmCamera(cam)}>
+                        <Trash2 size={13} /> Remove
+                      </button>
+                    )}
+                  </div>
 
-          {/* Keyboard Shortcuts Guide */}
-          <div className="ptz-shortcuts">
-            <div style={{ fontSize: '.7rem', fontWeight: 800, color: '#f8fafc', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
-              ⌨️ Keyboard Shortcuts
-              <span style={{ fontSize: '.6rem', fontWeight: 600, color: '#4ade80', background: 'rgba(34,197,94,.15)', padding: '1px 6px', borderRadius: 4 }}>
-                Active
-              </span>
-            </div>
-            <div style={{ fontSize: '.64rem', color: 'var(--text-muted)', lineHeight: 1.8 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Pan / Tilt</span>
-                <span style={{ color: '#fff', fontFamily: 'var(--mono)', fontWeight: 700 }}>↑ ↓ ← → / WASD</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Zoom In / Out</span>
-                <span style={{ color: '#fff', fontFamily: 'var(--mono)', fontWeight: 700 }}>+ / − (or E / Q)</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Reset Home</span>
-                <span style={{ color: '#fff', fontFamily: 'var(--mono)', fontWeight: 700 }}>H / Home</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Recall Preset</span>
-                <span style={{ color: '#fff', fontFamily: 'var(--mono)', fontWeight: 700 }}>1 to 9</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Cycle Cam</span>
-                <span style={{ color: '#fff', fontFamily: 'var(--mono)', fontWeight: 700 }}>[ and ]</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+                  {directUrl && (
+                    <p className="ptzc-url mono"><Wifi size={12} /><span>{directUrl}</span></p>
+                  )}
 
-      {/* ── ADD IP CAMERA MODAL ── */}
-      {showAddCamera && (
-        <div
-          style={{
-            position: 'fixed', inset: 0, background: 'rgba(0,0,0,.75)', zIndex: 1000,
-            display: 'flex', alignItems: 'center', justifyContent: 'center', backdropFilter: 'blur(8px)',
-          }}
-          onClick={(e) => { if (e.target === e.currentTarget) setShowAddCamera(false); }}
-        >
-          <div style={{
-            background: 'var(--bg-card)', border: '1px solid rgba(255,255,255,.15)', borderRadius: 14,
-            padding: 24, width: 440, maxWidth: '90vw', boxShadow: '0 20px 50px rgba(0,0,0,.8)',
-          }}>
-            <h3 style={{ margin: '0 0 16px 0', fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: 8 }}>
-              📹 Add IP PTZ Camera
-            </h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div>
-                <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>Camera Name</label>
-                <input
-                  className="form-input"
-                  placeholder="Main Stage PTZ"
-                  value={addForm.name}
-                  onChange={e => setAddForm(p => ({ ...p, name: e.target.value }))}
-                  style={{ width: '100%' }}
-                />
-              </div>
-              <div>
-                <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>Model</label>
-                <input
-                  className="form-input"
-                  placeholder="PTZOptics 30x / Lumens / BirdDog"
-                  value={addForm.model}
-                  onChange={e => setAddForm(p => ({ ...p, model: e.target.value }))}
-                  style={{ width: '100%' }}
-                />
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <div style={{ flex: 2 }}>
-                  <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>IP Address</label>
-                  <input
-                    className="form-input"
-                    placeholder="192.168.1.101"
-                    value={addForm.ip}
-                    onChange={e => setAddForm(p => ({ ...p, ip: e.target.value }))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>Port</label>
-                  <input
-                    className="form-input"
-                    type="number"
-                    value={addForm.port}
-                    onChange={e => setAddForm(p => ({ ...p, port: parseInt(e.target.value) || 80 }))}
-                    style={{ width: '100%' }}
-                  />
+                  <div className="ptzc-telemetry">
+                    <span className="pp-eyebrow">Live telemetry</span>
+                    <div className="ptzc-tel-grid">
+                      <div><em>Resolution</em><b className="mono">{telemetry.resolution || '—'}</b></div>
+                      <div><em>Frame rate</em><b className="mono">{fpsReadout}</b></div>
+                      <div><em>Bitrate</em><b className="mono">{telemetry.bitrate ? `${telemetry.bitrate} kbps` : '—'}</b></div>
+                      <div><em>Signal</em><b className="mono">{telemetry.signal >= 0 ? `${telemetry.signal}%` : '—'}</b></div>
+                      <div><em>Battery</em><b className="mono">{telemetry.battery >= 0 ? `${telemetry.battery}%` : '—'}</b></div>
+                      <div><em>Feed</em><b className="mono">{effectiveLive ? 'Streaming' : 'Waiting'}</b></div>
+                    </div>
+                  </div>
+
+                  {cam.isPhone && (
+                    <div className="ptzc-phone">
+                      <span className="pp-eyebrow">Phone remote</span>
+                      <div className="ptzc-phone-grid">
+                        <button type="button" className="ptzc-phone-btn" onClick={() => sendPhoneCmd('flip')}>
+                          <SwitchCamera size={14} /> Flip lens
+                        </button>
+                        <button type="button" className="ptzc-phone-btn" onClick={() => sendPhoneCmd('torch')}>
+                          <Flashlight size={14} /> Torch
+                        </button>
+                        <button type="button" className="ptzc-phone-btn" onClick={() => sendPhoneCmd('mute')}>
+                          <Mic size={14} /> Mic toggle
+                        </button>
+                      </div>
+                      <p className="pp-hint">Commands travel over the phone camera&apos;s live device socket.</p>
+                    </div>
+                  )}
+
+                  <div className="ptzc-vu">
+                    <div className="ptzc-vu-head">
+                      <span className="pp-eyebrow">Monitor audio</span>
+                      <span className={`mono ${isMuted ? '' : 'is-live'}`}>{isMuted ? 'MUTED' : 'LIVE'}</span>
+                    </div>
+                    <div className="ptzc-vu-row">
+                      <span className="mono">L</span>
+                      <span className="ptzc-vu-track"><i style={{ width: `${vuLevel.left}%` }} /></span>
+                    </div>
+                    <div className="ptzc-vu-row">
+                      <span className="mono">R</span>
+                      <span className="ptzc-vu-track"><i style={{ width: `${vuLevel.right}%` }} /></span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="ptzc-side-empty">Select a camera from the fleet strip or add an IP camera to inspect its telemetry and link status.</p>
+              )}
+            </Reveal>
+
+            {/* Keyboard shortcuts */}
+            <Reveal className="ptzc-side-card pp-panel ptzc-shortcuts" y={12}>
+              <div className="ptzc-card-head">
+                <div className="ptzc-sec-title">
+                  <span className="ptzc-sec-icon"><Keyboard size={15} /></span>
+                  <div>
+                    <span className="pp-eyebrow">Keyboard</span>
+                    <h2>Shortcut guide</h2>
+                  </div>
                 </div>
               </div>
-              <div>
-                <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>Control Protocol</label>
-                <select
-                  className="form-input"
-                  value={addForm.protocol}
-                  onChange={e => setAddForm(p => ({ ...p, protocol: e.target.value }))}
-                  style={{ width: '100%' }}
-                >
-                  {PROTOCOLS.map(p => <option key={p} value={p}>{p}</option>)}
-                </select>
-              </div>
-              <div>
-                <label style={{ fontSize: '.75rem', fontWeight: 600, display: 'block', marginBottom: 4 }}>
-                  Direct Video Stream URL (RTSP / MJPEG / HTTP Optional)
-                </label>
-                <input
-                  className="form-input"
-                  placeholder="http://192.168.1.101/mjpeg or rtsp://..."
-                  value={addForm.streamUrl}
-                  onChange={e => setAddForm(p => ({ ...p, streamUrl: e.target.value }))}
-                  style={{ width: '100%' }}
-                />
-              </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                <button className="btn btn-primary" onClick={addCamera} style={{ flex: 1 }}>Add Camera</button>
-                <button className="btn btn-outline" onClick={() => setShowAddCamera(false)} style={{ flex: 1 }}>Cancel</button>
-              </div>
-            </div>
-          </div>
+              <ul className="ptzc-short-list">
+                {SHORTCUTS.map((row) => (
+                  <li key={row.label}>
+                    <span>{row.label}</span>
+                    <span className="ptzc-keys">
+                      {row.keys.map((k) => <Kbd key={k}>{k}</Kbd>)}
+                    </span>
+                  </li>
+                ))}
+                <li>
+                  <span>Set target vector</span>
+                  <span className="ptzc-keys"><span className="ptzc-key-note">Click the live monitor</span></span>
+                </li>
+              </ul>
+              <p className="pp-hint">Shortcuts pause while typing in a field or when a dialog is open.</p>
+            </Reveal>
+          </aside>
         </div>
       )}
+
+      {/* Add camera modal */}
+      <Modal
+        open={addOpen}
+        onClose={closeAddCamera}
+        eyebrow="PTZ fleet"
+        title="Add IP camera"
+        footer={
+          <>
+            <button type="button" className="pp-cta pp-cta-ghost" onClick={closeAddCamera} disabled={adding}>Cancel</button>
+            <button type="button" className="pp-cta" onClick={addCamera} disabled={adding}>
+              {adding ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+              {adding ? 'Adding...' : 'Add camera'}
+            </button>
+          </>
+        }
+      >
+        <div className="ptzc-form">
+          {addError && <div className="ptzc-form-error" role="alert"><Info size={13} /><span>{addError}</span></div>}
+          <div className="ptzc-form-grid">
+            <div className="pp-field">
+              <label htmlFor="ptzc-add-name">Camera name</label>
+              <input
+                id="ptzc-add-name"
+                className="pp-input"
+                value={addForm.name}
+                onChange={(e) => { setAddForm({ ...addForm, name: e.target.value }); if (addError) setAddError(''); }}
+                placeholder="Main stage PTZ"
+                autoFocus
+              />
+            </div>
+            <div className="pp-field">
+              <label htmlFor="ptzc-add-model">Model <span className="ptzc-optional">optional</span></label>
+              <input
+                id="ptzc-add-model"
+                className="pp-input"
+                value={addForm.model}
+                onChange={(e) => setAddForm({ ...addForm, model: e.target.value })}
+                placeholder="PTZ Optics 30x"
+              />
+            </div>
+          </div>
+          <div className="ptzc-form-grid ptzc-form-grid-addr">
+            <div className="pp-field">
+              <label htmlFor="ptzc-add-ip">IP address</label>
+              <input
+                id="ptzc-add-ip"
+                className="pp-input mono"
+                value={addForm.ip}
+                onChange={(e) => { setAddForm({ ...addForm, ip: e.target.value }); if (addError) setAddError(''); }}
+                placeholder="192.168.1.120"
+                inputMode="decimal"
+              />
+            </div>
+            <div className="pp-field">
+              <label htmlFor="ptzc-add-port">Port</label>
+              <input
+                id="ptzc-add-port"
+                className="pp-input mono"
+                value={addForm.port}
+                onChange={(e) => { setAddForm({ ...addForm, port: e.target.value }); if (addError) setAddError(''); }}
+                placeholder="80"
+                inputMode="numeric"
+              />
+            </div>
+            <div className="pp-field">
+              <label htmlFor="ptzc-add-protocol">Protocol</label>
+              <select
+                id="ptzc-add-protocol"
+                className="pp-select"
+                value={addForm.protocol}
+                onChange={(e) => setAddForm({ ...addForm, protocol: e.target.value })}
+              >
+                {PROTOCOLS.map((p) => <option key={p} value={p}>{p}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="pp-field">
+            <label htmlFor="ptzc-add-stream">HTTP stream URL <span className="ptzc-optional">optional</span></label>
+            <div className="pp-input-icon">
+              <Wifi size={14} />
+              <input
+                id="ptzc-add-stream"
+                className="pp-input mono"
+                value={addForm.streamUrl}
+                onChange={(e) => setAddForm({ ...addForm, streamUrl: e.target.value })}
+                placeholder="http://192.168.1.120/mjpeg"
+                onKeyDown={(e) => { if (e.key === 'Enter' && !adding) addCamera(); }}
+              />
+            </div>
+            <span className="pp-hint">HTTP or HTTPS MJPEG / JPEG preview URL. RTSP and HLS feeds need a gateway before they can be shown in the browser.</span>
+          </div>
+          <div className="ptzc-form-note">
+            <PlugZap size={13} />
+            <span>Adds the camera to the PTZ desk with its control address. Use <strong>Test link</strong> afterwards to probe reachability.</span>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Save / store preset modal */}
+      <Modal
+        open={Boolean(presetModal)}
+        onClose={() => { if (!savingPreset) setPresetModal(null); }}
+        eyebrow={presetModal?.mode === 'store' ? 'Overwrite slot' : 'New preset'}
+        title={presetModal?.mode === 'store'
+          ? `Store framing in slot ${Number(presetModal?.index || 0) + 1}`
+          : 'Save current shot'}
+        size="sm"
+        footer={
+          <>
+            <button type="button" className="pp-cta pp-cta-ghost" onClick={() => setPresetModal(null)} disabled={savingPreset}>Cancel</button>
+            <button
+              type="button"
+              className="pp-cta"
+              onClick={savePresetFromModal}
+              disabled={savingPreset || !String(presetModal?.name || '').trim()}
+            >
+              {savingPreset ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
+              {savingPreset ? 'Saving...' : (presetModal?.mode === 'store' ? 'Store in slot' : 'Save preset')}
+            </button>
+          </>
+        }
+      >
+        <div className="ptzc-form">
+          {presetModal?.error && <div className="ptzc-form-error" role="alert"><Info size={13} /><span>{presetModal.error}</span></div>}
+          <div className="pp-field">
+            <label htmlFor="ptzc-preset-name">Preset name</label>
+            <input
+              id="ptzc-preset-name"
+              className="pp-input"
+              value={presetModal?.name || ''}
+              onChange={(e) => setPresetModal((p) => (p ? { ...p, name: e.target.value, error: '' } : p))}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !savingPreset) savePresetFromModal(); }}
+              placeholder="Podium close-up"
+              maxLength={60}
+              autoFocus
+            />
+          </div>
+          <div className="ptzc-snap">
+            <span className="pp-eyebrow">Framing to capture</span>
+            <div className="ptzc-snap-grid">
+              <div><em>Pan</em><b className="mono">{fmtSigned(localPTZ.pan)}</b></div>
+              <div><em>Tilt</em><b className="mono">{fmtSigned(localPTZ.tilt)}</b></div>
+              <div><em>Zoom</em><b className="mono">{Math.round(localPTZ.zoom)}%</b></div>
+              <div><em>Focus</em><b className="mono">{Math.round(localPTZ.focus)}%</b></div>
+            </div>
+          </div>
+          {presetModal?.mode === 'store' && (
+            <p className="pp-hint">This slot currently holds another framing; storing replaces it with the capture above.</p>
+          )}
+        </div>
+      </Modal>
+
+      {/* Delete preset confirmation */}
+      <Modal
+        open={Boolean(confirmPreset)}
+        onClose={() => { if (!deletingPreset) setConfirmPreset(null); }}
+        eyebrow="Shot matrix"
+        title="Delete this preset?"
+        size="sm"
+        footer={
+          <>
+            <button type="button" className="pp-cta pp-cta-ghost" onClick={() => setConfirmPreset(null)} disabled={deletingPreset}>Cancel</button>
+            <button type="button" className="pp-cta pp-cta-danger" onClick={deleteConfirmedPreset} disabled={deletingPreset}>
+              {deletingPreset ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />}
+              {deletingPreset ? 'Deleting...' : 'Delete preset'}
+            </button>
+          </>
+        }
+      >
+        <p className="ptzc-confirm">
+          <strong>{confirmPreset?.name}</strong> will be removed from <strong>{cam?.name || 'this camera'}</strong>.
+          The framing it remembers is cleared; the camera stays where it is now.
+        </p>
+      </Modal>
+
+      {/* Remove camera confirmation */}
+      <Modal
+        open={Boolean(confirmCamera)}
+        onClose={() => { if (!removingCamera) setConfirmCamera(null); }}
+        eyebrow="PTZ fleet"
+        title="Remove this camera?"
+        size="sm"
+        footer={
+          <>
+            <button type="button" className="pp-cta pp-cta-ghost" onClick={() => setConfirmCamera(null)} disabled={removingCamera}>Cancel</button>
+            <button type="button" className="pp-cta pp-cta-danger" onClick={removeConfirmedCamera} disabled={removingCamera}>
+              {removingCamera ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />}
+              {removingCamera ? 'Removing...' : 'Remove camera'}
+            </button>
+          </>
+        }
+      >
+        <p className="ptzc-confirm">
+          <strong>{confirmCamera?.name}</strong> at <code className="mono">{confirmCamera?.ip}:{confirmCamera?.port}</code> will be removed from the PTZ desk.
+          This only clears the saved entry on this server; the physical camera is untouched.
+        </p>
+      </Modal>
     </div>
   );
 }
