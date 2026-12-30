@@ -13,8 +13,8 @@ const STATUS_TONE = { idle: 'info', connecting: 'warn', live: 'live', error: 'ne
 const INFRA = [
   {
     title: 'WebRTC', tag: 'Active', tone: 'on', icon: Antenna,
-    description: 'Primary low-latency transport for camera uplinks and browser previews.',
-    facts: [['Protocol', 'WebRTC'], ['Signaling', 'Socket.IO'], ['NAT traversal', 'STUN / TURN configured']],
+    description: 'Primary low-latency browser camera transport (Chrome / Safari, no app). Tunnel carries HTTPS signaling only.',
+    facts: [['Protocol', 'WebRTC (DTLS-SRTP)'], ['Signaling', 'Auth Socket.IO (WSS)'], ['NAT traversal', 'Twilio NTS TURN · TCP/TLS 443']],
     accent: 'lime',
   },
   {
@@ -106,6 +106,7 @@ export default function Streaming() {
         )}
         actions={(
           <>
+            <button type="button" className="btn btn-sm" onClick={() => navigate('/devices')}><Antenna size={14} /> Pair mobile camera</button>
             <button type="button" className="btn btn-sm" onClick={load}><RefreshCw size={14} /> Refresh</button>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate('/restream')}><Globe2 size={14} /> Restream destinations</button>
           </>

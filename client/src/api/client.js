@@ -30,6 +30,9 @@ export const devicesApi = {
   update: (id, d) => api(`/api/devices/${id}`, { method: 'PUT', body: JSON.stringify(d) }),
   delete: (id) => api(`/api/devices/${id}`, { method: 'DELETE' }),
   qr: (id) => api(`/api/devices/${id}/qr`),
+  rotateToken: (id) => api(`/api/devices/${id}/rotate-token`, { method: 'POST' }),
+  outputLink: (id) => api(`/api/devices/${id}/output-link`),
+  pair: (token) => api('/api/devices/pair', { method: 'POST', body: JSON.stringify({ token }) }),
   addTag: (id, tag) => api(`/api/devices/${id}/tags`, { method: 'POST', body: JSON.stringify({ tag }) }),
   removeTag: (id, tag) => api(`/api/devices/${id}/tags/${tag}`, { method: 'DELETE' }),
   setTally: (id, state) => api(`/api/devices/${id}/tally`, { method: 'POST', body: JSON.stringify({ state }) }),
@@ -41,6 +44,7 @@ export const streamsApi = {
   create: (d) => api('/api/streams', { method: 'POST', body: JSON.stringify(d) }),
   end: (id) => api(`/api/streams/${id}/end`, { method: 'POST' }),
   updateMetrics: (id, d) => api(`/api/streams/${id}/metrics`, { method: 'PUT', body: JSON.stringify(d) }),
+  viewerToken: (scope, device_id) => api('/api/streams/viewer-token', { method: 'POST', body: JSON.stringify({ scope, device_id }) }),
 };
 
 export const eventsApi = {

@@ -126,7 +126,16 @@ function mockDbQuery(sql, params, isOne) {
     const tags = memDB.tags || [];
     result = tags.filter(t => t.device_id === params[0]);
   }
-  else if (sql.includes('FROM streams')) result = memDB.streams;
+  else if (sql.includes('FROM streams')) {
+    result = [...memDB.streams];
+    if (sql.includes("status IN ('connecting','live')")) {
+      result = result.filter((s) => s.status === 'connecting' || s.status === 'live');
+    } else if (sql.includes('WHERE device_id')) {
+      result = result.filter((s) => s.device_id === params[0]).slice(-10).reverse();
+    } else if (sql.includes('ORDER BY created_at DESC')) {
+      result.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    }
+  }
   else if (sql.includes('FROM events')) result = memDB.events;
   else if (sql.includes('FROM users')) result = memDB.users;
   else if (sql.includes('FROM vmix_connections')) result = memDB.vmix;
@@ -144,6 +153,10 @@ function mockDbQuery(sql, params, isOne) {
     }
     if (sql.includes('FROM devices')) {
       const count = memDB.devices.length;
+      return isOne ? { count } : [{ count }];
+    }
+    if (sql.includes('FROM streams WHERE status=\'live\'')) {
+      const count = memDB.streams.filter((s) => s.status === 'live').length;
       return isOne ? { count } : [{ count }];
     }
     return isOne ? { count: 0 } : [{ count: 0 }];
@@ -208,6 +221,57 @@ function mockDbRun(sql, params) {
       d.tally_state = params[0];
     }
     saveMemBackup();
+  } else if (sql.includes('UPDATE devices SET pairing_token')) {
+    const d = memDB.devices.find(x => x.id === params[1]);
+    if (d) {
+      d.pairing_token = params[0];
+      d.updated_at = new Date().toISOString();
+    }
+    saveMemBackup();
+  } else if (sql.includes('INSERT INTO streams')) {
+    if (!memDB.streams) memDB.streams = [];
+    memDB.streams.push({
+      id: params[0],
+      device_id: params[1] || null,
+      endpoint_url: params[2] || '',
+      protocol: params[3] || 'webrtc',
+      status: params[4] || 'connecting',
+      resolution: params[5] || '',
+      fps: params[6] || 0,
+      bitrate: params[7] || 0,
+      codec: params[8] || 'H264',
+      latency_ms: 0,
+      packet_loss: 0,
+      uptime_seconds: 0,
+      started_at: new Date().toISOString(),
+      ended_at: null,
+      created_at: new Date().toISOString(),
+    });
+    if (memDB.streams.length > 200) memDB.streams = memDB.streams.slice(-200);
+  } else if (sql.includes('UPDATE streams SET status=\'ended\'')) {
+    const s = (memDB.streams || []).find((x) => x.id === params[0]);
+    if (s) {
+      s.status = 'ended';
+      s.ended_at = new Date().toISOString();
+    }
+  } else if (sql.includes('UPDATE streams SET status=')) {
+    const s = (memDB.streams || []).find((x) => x.id === params[4]);
+    if (s) {
+      s.status = params[0];
+      s.latency_ms = params[1];
+      s.packet_loss = params[2];
+      s.uptime_seconds = params[3];
+    }
+  } else if (sql.includes('UPDATE streams SET bitrate=')) {
+    const s = (memDB.streams || []).find((x) => x.id === params[6]);
+    if (s) {
+      s.bitrate = params[0];
+      s.fps = params[1];
+      s.latency_ms = params[2];
+      s.packet_loss = params[3];
+      s.resolution = params[4];
+      s.uptime_seconds = params[5];
+    }
   } else if (sql.includes('DELETE FROM devices')) {
     memDB.devices = memDB.devices.filter(x => x.id !== params[0]);
     saveMemBackup();
@@ -296,6 +360,7 @@ const helpers = {
   updateDeviceInfo: (name, label, group, id) => run("UPDATE devices SET name=$1, label=$2, group_name=$3, updated_at=CURRENT_TIMESTAMP WHERE id=$4", [name, label, group, id]),
   setDeviceOffline: (id) => run("UPDATE devices SET is_online=0, updated_at=CURRENT_TIMESTAMP WHERE id=$1", [id]),
   updateTallyState: (state, id) => run("UPDATE devices SET tally_state=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2", [state, id]),
+  updateDevicePairingToken: (token, id) => run("UPDATE devices SET pairing_token=$1, updated_at=CURRENT_TIMESTAMP WHERE id=$2", [token, id]),
   deleteDevice: (id) => run('DELETE FROM devices WHERE id = $1', [id]),
 
   // Device Tags

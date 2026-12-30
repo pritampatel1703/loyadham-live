@@ -2,12 +2,17 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import {
+  STREAM_PROFILES,
+  getProfile,
   getIceConfig,
+  getLastTurnInfo,
   getTargetBitrateBps,
   preferVideoCodec,
   forceSdpBandwidth,
   applyVideoSenderQuality,
   applyReceiverQuality,
+  collectPeerStats,
+  computeAdaptiveBitrate,
   attachStreamToVideo,
   closePeer,
   stopMediaStream,
@@ -15,11 +20,16 @@ import {
 
 const URL = import.meta.env.VITE_API_URL || '';
 
+const MOBILE_PROFILE_ORDER = ['360p', '480p', '720p', '1080p', '2160p'];
+const isLikelyMobile = () =>
+  typeof navigator !== 'undefined' && (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 900);
+
 const resMap = {
-  '480p': { width: 854, height: 480 },
-  '720p': { width: 1280, height: 720 },
-  '1080p': { width: 1920, height: 1080 },
-  '2160p': { width: 3840, height: 2160 },
+  '360p': { width: STREAM_PROFILES['360p'].width, height: STREAM_PROFILES['360p'].height },
+  '480p': { width: STREAM_PROFILES['480p'].width, height: STREAM_PROFILES['480p'].height },
+  '720p': { width: STREAM_PROFILES['720p'].width, height: STREAM_PROFILES['720p'].height },
+  '1080p': { width: STREAM_PROFILES['1080p'].width, height: STREAM_PROFILES['1080p'].height },
+  '2160p': { width: STREAM_PROFILES['2160p'].width, height: STREAM_PROFILES['2160p'].height },
 };
 
 // Per-resolution/FPS sender bitrate ceilings live in webrtc.js (getTargetBitrateBps)
@@ -66,30 +76,57 @@ function findSenderByKind(pc, kind) {
  */
 function applyVideoEncoderParams(sender, opts = {}) {
   if (!sender) return;
+  const profile = getProfile(opts.resolution);
   applyVideoSenderQuality(sender, {
-    maxBitrate: opts.maxBitrate || getTargetBitrateBps(opts.resolution, opts.fps),
+    maxBitrate: opts.maxBitrate || profile.startBitrate || getTargetBitrateBps(opts.resolution, opts.fps),
     maxFramerate: opts.fps && opts.fps >= 15 && opts.fps <= 120 ? opts.fps : null,
+    scaleResolutionDownBy: opts.scaleResolutionDownBy || 1.0,
     degradationPreference: 'balanced',
     contentHint: 'motion',
   });
 }
 
 function forceTargetBitrateSDP(sdp, resolution, fps) {
-  const kbps = Math.round(getTargetBitrateBps(resolution, fps) / 1000);
+  const profile = getProfile(resolution);
+  const highFps = Number(fps) >= 45;
+  const kbps = highFps ? Math.round(profile.sdpKbps * 1.3) : profile.sdpKbps;
   return forceSdpBandwidth(sdp, kbps);
 }
 
 export default function Camera() {
-  const [params] = useSearchParams();
-  const token = params.get('token');
-  const [status, setStatus] = useState('connecting');
+  const [params, setParams] = useSearchParams();
+  const urlToken = (params.get('token') || '').trim();
+  const [manualToken, setManualToken] = useState('');
+  const [token, setToken] = useState(urlToken);
+  const [status, setStatus] = useState(urlToken ? 'pairing' : 'no-token');
+  const [errorDetail, setErrorDetail] = useState('');
+  const [micWarning, setMicWarning] = useState('');
   const [deviceName, setDeviceName] = useState('');
   const [deviceId, setDeviceId] = useState('');
   const deviceIdRef = useRef('');
   const [facingMode, setFacingMode] = useState('environment');
   const [isMuted, setIsMuted] = useState(false);
   const [isTorch, setIsTorch] = useState(false);
-  const [resolution, setResolution] = useState('1080p');
+  const [resolution, setResolution] = useState(() => (isLikelyMobile() ? '720p' : '1080p'));
+  const [adaptiveBitrate, setAdaptiveBitrate] = useState(true);
+  const [forceRelay, setForceRelay] = useState(false);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [streamPhase, setStreamPhase] = useState('standby'); // standby | waiting | connecting | live | reconnecting | error
+  const [liveStats, setLiveStats] = useState({
+    bitrateKbps: 0,
+    targetKbps: 0,
+    fps: 0,
+    rttMs: 0,
+    packetLossPct: 0,
+    transportLabel: '',
+    transportKey: '',
+    bytesSent: 0,
+    width: 0,
+    height: 0,
+    hasRelay: null,
+    turnProvider: '',
+    isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+  });
   const [battery, setBattery] = useState(-1);
   const [signal, setSignal] = useState(-1);
   const [elapsed, setElapsed] = useState(0);
@@ -98,6 +135,9 @@ export default function Camera() {
   const [tally, setTally] = useState('off');
   const [detectedBrand, setDetectedBrand] = useState(null); // 'dji' | 'gopro' | 'capture_card' | null
   const [showSetupGuide, setShowSetupGuide] = useState(false);
+  const [detectedOrientation, setDetectedOrientation] = useState(() =>
+    typeof window !== 'undefined' && window.innerHeight > window.innerWidth ? 'portrait' : 'landscape'
+  );
 
   // Settings States
   const [showSettings, setShowSettings] = useState(false);
@@ -155,6 +195,63 @@ export default function Camera() {
   const targetOrientation = useRef({ pitch: null, yaw: null });
   const peersRef = useRef(new Map()); // peerId -> RTCPeerConnection
   const iceQueuesRef = useRef(new Map()); // peerId -> RTCIceCandidateInit[]
+
+  const sessionTokenRef = useRef('');
+  const sessionExpiryRef = useRef(0);
+  const maxPeersRef = useRef(3);
+  const isPublishingRef = useRef(false);
+  isPublishingRef.current = isPublishing;
+  const adaptiveBitrateRef = useRef(true);
+  adaptiveBitrateRef.current = adaptiveBitrate;
+  const forceRelayRef = useRef(false);
+  forceRelayRef.current = forceRelay;
+  const peerStatsPrevRef = useRef(new Map()); // peerId -> prev stats snapshot
+  const abrStateRef = useRef(new Map()); // peerId -> { badStreak, goodStreak, scaleDown, fpsCap }
+  const abrBitrateRef = useRef(new Map()); // peerId -> current bitrate bps
+  const relayFallbackUsedRef = useRef(new Set()); // peerId that already auto-retried in relay mode
+  const statsTimerRef = useRef(null);
+  const tokenRefreshTimerRef = useRef(null);
+  const wakeLockRef = useRef(null);
+  const latestTelemetryRef = useRef({ bitrateKbps: 0, fps: 0, rttMs: 0, packetLossPct: 0, transportKey: '', bytesSent: 0, connected: false });
+
+  // Sync URL token changes
+  useEffect(() => {
+    if (urlToken && urlToken !== token) setToken(urlToken);
+  }, [urlToken, token]);
+
+  // Keep orientation badge responsive to physical rotation on iOS & Android
+  useEffect(() => {
+    const onResize = () => {
+      setDetectedOrientation(window.innerHeight > window.innerWidth ? 'portrait' : 'landscape');
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  // Wake Lock helper keeps the phone screen alive while actively streaming
+  const requestWakeLock = useCallback(async () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && !wakeLockRef.current && document.visibilityState === 'visible') {
+        const wl = await navigator.wakeLock.request('screen');
+        wakeLockRef.current = wl;
+        wl.addEventListener?.('release', () => {
+          if (wakeLockRef.current === wl) wakeLockRef.current = null;
+        });
+      }
+    } catch (_) {}
+  }, []);
+
+  const releaseWakeLock = useCallback(async () => {
+    const wl = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (wl) {
+      try { await wl.release(); } catch (_) {}
+    }
+  }, []);
 
   // Reliability internals
   const mountedRef = useRef(true);
@@ -323,13 +420,16 @@ export default function Camera() {
 
     if (!navigator.mediaDevices?.getUserMedia) {
       console.error('[Camera] getUserMedia is not available (HTTPS is required on mobile).');
+      setErrorDetail(window.isSecureContext
+        ? 'This browser does not expose camera access (navigator.mediaDevices.getUserMedia missing).'
+        : 'Camera access requires HTTPS on mobile browsers. Open the secure Tailscale / Cloudflare HTTPS link.');
       if (seq === startSeqRef.current && !streamRef.current) setStatus('camera-error');
       return null;
     }
 
     try {
       const s = settingsRef.current;
-      const r = resMap[s.resolution] || resMap['1080p'];
+      const r = resMap[s.resolution] || resMap['720p'];
       const fps = s.frameRate || 30;
 
       const videoConstraints = {
@@ -350,11 +450,11 @@ export default function Camera() {
       // Acquire the new stream BEFORE stopping the old one so a failed
       // settings change never kills an already-working feed.
       let rawStream = null;
+      let audioDeniedWarning = '';
       try {
         rawStream = await getUM({ video: videoConstraints, audio: audioConstraints });
       } catch (err1) {
-        // Retry with lighter constraints / video-only (missing mic, unsupported
-        // stabilization/blur modes, or a stale camera id).
+        // Retry with lighter video + audio first before dropping audio
         const lightVideo = {
           width: { ideal: r.width },
           height: { ideal: r.height },
@@ -363,16 +463,34 @@ export default function Camera() {
         if (s.selectedCameraId) lightVideo.deviceId = { ideal: s.selectedCameraId };
         else if (s.facingMode) lightVideo.facingMode = { ideal: s.facingMode };
         try {
-          rawStream = await getUM({ video: lightVideo, audio: false });
-        } catch (err2) {
+          rawStream = await getUM({ video: lightVideo, audio: true });
+        } catch (errAudio) {
           try {
-            rawStream = await getUM({ video: true, audio: false });
-          } catch (err3) {
-            console.error('[Camera] getUserMedia failed:', err1?.name, err1?.message, '| retry:', err2?.name, err2?.message);
-            throw err1 || err2 || err3;
+            rawStream = await getUM({ video: lightVideo, audio: false });
+            audioDeniedWarning = 'Microphone unavailable or denied — streaming video only. Enable microphone permission in browser settings for audio.';
+          } catch (err2) {
+            try {
+              rawStream = await getUM({ video: true, audio: false });
+              audioDeniedWarning = 'Using default camera (video only).';
+            } catch (err3) {
+              console.error('[Camera] getUserMedia failed:', err1?.name, err1?.message, '| retry:', err2?.name, err2?.message);
+              const errName = err1?.name || err2?.name || err3?.name || '';
+              if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+                setErrorDetail('Camera permission was denied. Tap the lock/settings icon in your browser address bar, allow Camera & Microphone, then tap Retry.');
+              } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+                setErrorDetail('No camera was found on this device.');
+              } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+                setErrorDetail('Your camera is currently busy in another app. Close other camera apps and tap Retry.');
+              } else {
+                setErrorDetail(err1?.message || 'Could not start camera.');
+              }
+              throw err1 || err2 || err3;
+            }
           }
         }
       }
+      setMicWarning(audioDeniedWarning);
+      setErrorDetail('');
 
       // A newer startCamera() call superseded this one while we waited
       if (seq !== startSeqRef.current) {
@@ -435,7 +553,7 @@ export default function Camera() {
         try { await rawTrack.applyConstraints({ advanced: [{ zoom: s.zoom }] }); } catch (_) {}
       }
 
-      const maxBitrate = getTargetBitrateBps(s.resolution, fps);
+      const maxBitrate = getProfile(s.resolution).startBitrate;
       let finalStream = rawStream;
 
       // Canvas pipeline only when software processing is actually active.
@@ -563,13 +681,15 @@ export default function Camera() {
       // Swap tracks on every open viewer connection without renegotiation
       const liveVideo = finalStream.getVideoTracks().find((t) => t.readyState === 'live') || finalStream.getVideoTracks()[0] || null;
       const liveAudio = finalStream.getAudioTracks().find((t) => t.readyState === 'live') || null;
-      for (const [, pc] of peersRef.current) {
+      for (const [pid, pc] of peersRef.current) {
         if (!pc || typeof pc !== 'object' || pc.connectionState === 'closed') continue;
         const videoSender = findSenderByKind(pc, 'video');
         if (videoSender && liveVideo) {
           try {
             await videoSender.replaceTrack(liveVideo);
-            applyVideoEncoderParams(videoSender, { fps, maxBitrate });
+            abrBitrateRef.current.set(pid, maxBitrate);
+            abrStateRef.current.delete(pid);
+            applyVideoEncoderParams(videoSender, { resolution: s.resolution, fps, maxBitrate });
           } catch (err) {
             console.warn('[Camera] sender.replaceTrack(video) failed:', err?.message || err);
           }
@@ -584,8 +704,8 @@ export default function Camera() {
 
       if (!mountedRef.current) return finalStream;
 
-      // Flush viewers that requested a feed while the camera was still warming up
-      if (pendingPeersRef.current.size > 0) {
+      // Flush viewers only when the operator has explicitly started streaming
+      if (isPublishingRef.current && pendingPeersRef.current.size > 0) {
         const queued = [...pendingPeersRef.current];
         pendingPeersRef.current.clear();
         queued.forEach((peerId) => handlePeerJoinedRef.current?.({ peerId }));
@@ -606,13 +726,13 @@ export default function Camera() {
 
   // Restart camera when capture settings change (debounced + serialized)
   useEffect(() => {
-    if (statusRef.current !== 'live' || lastAppliedSettingsKeyRef.current === settingsKey) {
+    if (statusRef.current !== 'ready' || lastAppliedSettingsKeyRef.current === settingsKey) {
       return undefined;
     }
     if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
     restartTimerRef.current = setTimeout(() => {
       restartTimerRef.current = null;
-      if (mountedRef.current && statusRef.current === 'live') startCamera();
+      if (mountedRef.current && statusRef.current === 'ready') startCamera();
     }, 120);
     return () => {
       if (restartTimerRef.current) {
@@ -626,13 +746,39 @@ export default function Camera() {
   const updateViewerState = useCallback(() => {
     const count = peersRef.current.size;
     setViewers(count);
-    setStreaming(count > 0);
+    if (!isPublishingRef.current) {
+      setStreaming(false);
+      setStreamPhase('standby');
+      return;
+    }
+    if (count === 0) {
+      setStreaming(false);
+      setStreamPhase('waiting');
+      return;
+    }
+    // Never claim 'live' until at least one peer is connected AND bytes are actively sent
+    const anyConnected = [...peersRef.current.values()].some((pc) => pc?.connectionState === 'connected');
+    if (anyConnected && latestTelemetryRef.current.bytesSent > 0) {
+      setStreaming(true);
+      setStreamPhase('live');
+    } else if (anyConnected) {
+      setStreaming(false);
+      setStreamPhase('connecting');
+    } else {
+      const anyDisconnected = [...peersRef.current.values()].some((pc) => pc?.connectionState === 'disconnected');
+      setStreaming(false);
+      setStreamPhase(anyDisconnected ? 'reconnecting' : 'connecting');
+    }
   }, []);
 
   const cleanupPeer = useCallback((peerId, pc) => {
     const current = peersRef.current.get(peerId);
     if (current !== pc) return;
     peersRef.current.delete(peerId);
+    peerStatsPrevRef.current.delete(peerId);
+    abrStateRef.current.delete(peerId);
+    abrBitrateRef.current.delete(peerId);
+    if (pc.__disconnectTimer) { clearTimeout(pc.__disconnectTimer); pc.__disconnectTimer = null; }
     closePeer(pc);
     iceQueuesRef.current.delete(peerId);
     const audioTrack = remoteAudioTracksRef.current.get(peerId);
@@ -649,10 +795,34 @@ export default function Camera() {
     updateViewerState();
   }, [updateViewerState]);
 
-  const createPeerConnection = useCallback(async (peerId) => {
+  const sendIceRestartOffer = useCallback(async (peerId, pc) => {
+    if (!pc || pc.connectionState === 'closed' || !sigSocketRef.current?.connected) return;
+    try {
+      pc.restartIce?.();
+      const offer = await pc.createOffer({ iceRestart: true });
+      offer.sdp = forceTargetBitrateSDP(offer.sdp, settingsRef.current.resolution, settingsRef.current.frameRate);
+      await pc.setLocalDescription(offer);
+      if (peersRef.current.get(peerId) !== pc || !sigSocketRef.current?.connected) return;
+      sigSocketRef.current.emit('offer', {
+        targetId: peerId,
+        sdp: pc.localDescription,
+        streamId: deviceIdRef.current,
+      });
+      lastOfferSentRef.current.set(peerId, Date.now());
+      console.log('[Camera] Sent ICE restart offer to', peerId);
+    } catch (err) {
+      console.warn('[Camera] ICE restart failed for', peerId, err?.message || err);
+    }
+  }, []);
+
+  const createPeerConnection = useCallback(async (peerId, { useRelayOnly = false } = {}) => {
     const existing = peersRef.current.get(peerId);
     if (existing) {
       peersRef.current.delete(peerId);
+      peerStatsPrevRef.current.delete(peerId);
+      abrStateRef.current.delete(peerId);
+      abrBitrateRef.current.delete(peerId);
+      if (existing.__disconnectTimer) clearTimeout(existing.__disconnectTimer);
       closePeer(existing);
       iceQueuesRef.current.delete(peerId);
       const oldTrack = remoteAudioTracksRef.current.get(peerId);
@@ -666,17 +836,30 @@ export default function Camera() {
     const videoTrack = sourceStream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
     if (!sourceStream || !videoTrack) return null;
 
-    const iceConfig = await getIceConfig();
+    const relayPolicy = (useRelayOnly || forceRelayRef.current) ? 'relay' : 'all';
+    const iceConfig = await getIceConfig({
+      token: sessionTokenRef.current,
+      iceTransportPolicy: relayPolicy,
+    });
+    const turnMeta = getLastTurnInfo();
+    setLiveStats((prev) => ({ ...prev, hasRelay: turnMeta.hasRelay, turnProvider: turnMeta.provider }));
+
     // Bail if another setup replaced our intent while awaiting ICE config
+    if (!isPublishingRef.current) return null;
     if (streamRef.current !== sourceStream) {
       const stillLive = streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live');
       if (!stillLive) return null;
     }
 
     const pc = new RTCPeerConnection(iceConfig);
+    pc.__useRelayOnly = relayPolicy === 'relay';
     peersRef.current.set(peerId, pc);
 
-    const audioTrack = sourceStream.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const profile = getProfile(settingsRef.current.resolution);
+    const startBitrate = profile.startBitrate;
+    abrBitrateRef.current.set(peerId, startBitrate);
+    abrStateRef.current.set(peerId, { badStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: settingsRef.current.frameRate || 30 });
+
     const activeVideo = streamRef.current?.getVideoTracks().find((t) => t.readyState === 'live') || null;
     const activeAudio = streamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
 
@@ -687,7 +870,7 @@ export default function Camera() {
       applyVideoEncoderParams(sender, {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+        maxBitrate: startBitrate,
       });
     } else {
       closePeer(pc);
@@ -705,8 +888,6 @@ export default function Camera() {
     pc.ontrack = (e) => {
       if (peersRef.current.get(peerId) !== pc) return;
       if (e.track.kind === 'audio') {
-        // Talkback audio from Production — collect into our own stream so
-        // playback doesn't depend on the remote SDP msid.
         remoteAudioTracksRef.current.set(peerId, e.track);
         try { e.track.enabled = true; } catch (_) {}
         let talkbackStream = audioRef.current?.srcObject;
@@ -733,7 +914,6 @@ export default function Camera() {
     };
 
     pc.onicecandidateerror = (e) => {
-      // 701 is a benign STUN host-resolution error on some networks
       if (e.errorCode !== 701) {
         console.warn('[Camera] ICE candidate error:', e.errorCode, e.errorText, e.url);
       }
@@ -745,38 +925,73 @@ export default function Camera() {
       console.log('[Camera] Connection state:', peerId, state);
       if (state === 'connected') {
         if (pc.__disconnectTimer) { clearTimeout(pc.__disconnectTimer); pc.__disconnectTimer = null; }
+        relayFallbackUsedRef.current.delete(peerId);
+        const curBps = abrBitrateRef.current.get(peerId) || startBitrate;
         applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
           resolution: settingsRef.current.resolution,
           fps: settingsRef.current.frameRate,
-          maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+          maxBitrate: curBps,
         });
         applyReceiverQuality(pc);
+        updateViewerState();
       } else if (state === 'failed') {
-        cleanupPeer(peerId, pc);
+        // Automatic TURN relay-only fallback on strict 4G/5G CGNAT networks
+        if (
+          isPublishingRef.current &&
+          !pc.__useRelayOnly &&
+          !relayFallbackUsedRef.current.has(peerId) &&
+          getLastTurnInfo().hasRelay
+        ) {
+          relayFallbackUsedRef.current.add(peerId);
+          console.warn('[Camera] Direct ICE failed — retrying via TURN relay-only for', peerId);
+          cleanupPeer(peerId, pc);
+          setStreamPhase('reconnecting');
+          handlePeerJoinedRef.current?.({ peerId, useRelayOnly: true, bypassDebounce: true });
+        } else {
+          cleanupPeer(peerId, pc);
+        }
       } else if (state === 'disconnected') {
+        setStreamPhase('reconnecting');
         if (pc.__disconnectTimer) clearTimeout(pc.__disconnectTimer);
+        // Attempt ICE restart quickly before tearing down (survives Wi-Fi <-> 4G handoff)
+        sendIceRestartOffer(peerId, pc);
         pc.__disconnectTimer = setTimeout(() => {
           if (peersRef.current.get(peerId) === pc && pc.connectionState !== 'connected') {
-            cleanupPeer(peerId, pc);
+            if (!pc.__useRelayOnly && !relayFallbackUsedRef.current.has(peerId) && getLastTurnInfo().hasRelay) {
+              relayFallbackUsedRef.current.add(peerId);
+              cleanupPeer(peerId, pc);
+              handlePeerJoinedRef.current?.({ peerId, useRelayOnly: true, bypassDebounce: true });
+            } else {
+              cleanupPeer(peerId, pc);
+            }
           }
-        }, 5000);
+        }, 7000);
       } else if (state === 'closed') {
         if (peersRef.current.get(peerId) === pc) cleanupPeer(peerId, pc);
       }
     };
 
     return pc;
-  }, [cleanupPeer]);
+  }, [cleanupPeer, sendIceRestartOffer, updateViewerState]);
 
   // When a production viewer joins our room, send them a fresh offer
-  const handlePeerJoined = useCallback(async ({ peerId } = {}) => {
-    if (!peerId) return;
+  const handlePeerJoined = useCallback(async ({ peerId, useRelayOnly = false, bypassDebounce = false } = {}) => {
+    if (!peerId || !isPublishingRef.current) return;
     if (!sigSocketRef.current?.connected) return;
 
+    // Protect mobile phone CPU & uplink from unbounded direct viewer fan-out
+    if (!peersRef.current.has(peerId) && peersRef.current.size >= maxPeersRef.current) {
+      sigSocketRef.current.emit('peer-rejected', {
+        targetId: peerId,
+        reason: `Camera viewer limit (${maxPeersRef.current}) reached. Use /output/pgm relay for extra viewers.`,
+        streamId: deviceIdRef.current,
+      });
+      return;
+    }
+
     const now = Date.now();
-    if (offerInFlightRef.current.has(peerId)) return;
-    // Collapse duplicate triggers (peer-joined + room-peers + need-offer storms)
-    if (now - (lastOfferSentRef.current.get(peerId) || 0) < 1200) return;
+    if (!bypassDebounce && offerInFlightRef.current.has(peerId)) return;
+    if (!bypassDebounce && now - (lastOfferSentRef.current.get(peerId) || 0) < 1200) return;
 
     const currentStream = streamRef.current;
     const hasLiveVideo = currentStream && currentStream.getVideoTracks().some((t) => t.readyState === 'live');
@@ -789,18 +1004,17 @@ export default function Camera() {
     offerInFlightRef.current.set(peerId, now);
     let pc = null;
     try {
-      pc = await createPeerConnection(peerId);
+      pc = await createPeerConnection(peerId, { useRelayOnly });
       if (!pc) {
-        pendingPeersRef.current.add(peerId);
+        if (isPublishingRef.current) pendingPeersRef.current.add(peerId);
         return;
       }
       const offer = await pc.createOffer();
       offer.sdp = forceTargetBitrateSDP(offer.sdp, settingsRef.current.resolution, settingsRef.current.frameRate);
       await pc.setLocalDescription(offer);
       if (peersRef.current.get(peerId) !== pc) return;
-      if (!sigSocketRef.current?.connected) {
-        // Signaling is down; keep the viewer pending and we'll retry when it returns
-        pendingPeersRef.current.add(peerId);
+      if (!sigSocketRef.current?.connected || !isPublishingRef.current) {
+        if (isPublishingRef.current) pendingPeersRef.current.add(peerId);
         cleanupPeer(peerId, pc);
         return;
       }
@@ -813,7 +1027,7 @@ export default function Camera() {
       applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+        maxBitrate: abrBitrateRef.current.get(peerId) || getProfile(settingsRef.current.resolution).startBitrate,
       });
       updateViewerState();
     } catch (err) {
@@ -844,7 +1058,7 @@ export default function Camera() {
       applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: getTargetBitrateBps(settingsRef.current.resolution, settingsRef.current.frameRate),
+        maxBitrate: abrBitrateRef.current.get(fromId) || getProfile(settingsRef.current.resolution).startBitrate,
       });
       applyReceiverQuality(pc);
     } catch (err) {
@@ -1085,121 +1299,136 @@ export default function Camera() {
     };
   }, []);
 
-  // ── Connect to server (device + signaling sockets with auto-recovery) ──
+  // ── Start / Stop Streaming (explicit user action after preview) ──
+  const startStreaming = useCallback(async () => {
+    const devId = deviceIdRef.current;
+    if (!devId) return;
+    if (!streamRef.current || !streamRef.current.getVideoTracks().some((t) => t.readyState === 'live')) {
+      const s = await startCamera();
+      if (!s) return;
+    }
+
+    setErrorDetail('');
+    isPublishingRef.current = true;
+    setIsPublishing(true);
+    setStreamPhase('waiting');
+    setElapsed(0);
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000);
+
+    requestWakeLock();
+    // Pre-fetch TURN credentials with the short-lived session JWT so relay is ready immediately
+    getIceConfig({ token: sessionTokenRef.current, forceRefresh: false }).then(() => {
+      const meta = getLastTurnInfo();
+      setLiveStats((prev) => ({ ...prev, hasRelay: meta.hasRelay, turnProvider: meta.provider }));
+    }).catch(() => {});
+
+    const devSock = deviceSocketRef.current;
+    const outSettings = typeof trackRef.current?.getSettings === 'function' ? trackRef.current.getSettings() : {};
+    const profile = getProfile(settingsRef.current.resolution);
+    if (devSock?.connected) {
+      devSock.emit('stream:start', {
+        resolution: outSettings.width && outSettings.height ? `${outSettings.width}x${outSettings.height}` : `${profile.width}x${profile.height}`,
+        fps: Math.round(outSettings.frameRate || settingsRef.current.frameRate || 30),
+        bitrate: Math.round(profile.startBitrate / 1000),
+        codec: 'H264',
+      });
+    }
+
+    const sigSock = sigSocketRef.current;
+    if (sigSock?.connected) {
+      sigSock.emit('join-room', { roomId: `camera-${devId}` });
+    }
+  }, [startCamera, requestWakeLock]);
+
+  const stopStreaming = useCallback(() => {
+    isPublishingRef.current = false;
+    setIsPublishing(false);
+    setStreaming(false);
+    setStreamPhase('standby');
+    setViewers(0);
+    latestTelemetryRef.current = { bitrateKbps: 0, fps: 0, rttMs: 0, packetLossPct: 0, transportKey: '', bytesSent: 0, connected: false };
+    setLiveStats((prev) => ({
+      ...prev,
+      bitrateKbps: 0,
+      targetKbps: 0,
+      fps: 0,
+      rttMs: 0,
+      packetLossPct: 0,
+      transportLabel: '',
+      transportKey: '',
+      bytesSent: 0,
+    }));
+
+    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+    setElapsed(0);
+    releaseWakeLock();
+
+    const devId = deviceIdRef.current;
+    const sigSock = sigSocketRef.current;
+    if (sigSock?.connected && devId) {
+      sigSock.emit('leave-room', { roomId: `camera-${devId}` });
+    }
+
+    const devSock = deviceSocketRef.current;
+    if (devSock?.connected) {
+      devSock.emit('stream:stop');
+    }
+
+    pendingPeersRef.current.clear();
+    offerInFlightRef.current.clear();
+    lastOfferSentRef.current.clear();
+    relayFallbackUsedRef.current.clear();
+    peersRef.current.forEach((pc) => {
+      if (pc.__disconnectTimer) clearTimeout(pc.__disconnectTimer);
+      try { closePeer(pc); } catch (_) {}
+    });
+    peersRef.current.clear();
+    peerStatsPrevRef.current.clear();
+    abrStateRef.current.clear();
+    abrBitrateRef.current.clear();
+    iceQueuesRef.current.clear();
+    remoteAudioTracksRef.current.clear();
+    if (audioRef.current) audioRef.current.srcObject = null;
+  }, [releaseWakeLock]);
+
+  // ── Connect to server (pair -> short-lived JWT -> device + signaling sockets) ──
   useEffect(() => {
-    if (!token) { setStatus('no-token'); return undefined; }
+    if (!token) {
+      setStatus('no-token');
+      return undefined;
+    }
 
     mountedRef.current = true;
-    const devSock = io(`${URL}/devices`, SOCKET_OPTS);
-    const sigSock = io(`${URL}/signaling`, SOCKET_OPTS);
-    deviceSocketRef.current = devSock;
-    sigSocketRef.current = sigSock;
+    let cancelled = false;
+    let devSock = null;
+    let sigSock = null;
 
-    const joinCameraRoom = () => {
-      const did = deviceIdRef.current;
-      if (!did || !sigSock.connected) return;
-      sigSock.emit('join-room', { roomId: `camera-${did}` });
-    };
-
-    const onDevConnect = () => {
-      if (!deviceIdRef.current) setStatus((s) => (s === 'live' ? s : 'registering'));
-      devSock.emit('device:register', { pairing_token: token });
-    };
-    devSock.on('connect', onDevConnect);
-    devSock.on('connect_error', (err) => console.warn('[Camera] Device socket error:', err?.message));
-
-    const onRegistered = async ({ device_id, device_name } = {}) => {
-      if (!device_id) return;
-      const isNewDevice = deviceIdRef.current !== device_id;
-      deviceIdRef.current = device_id;
-      setDeviceId(device_id);
-      setDeviceName(device_name || '');
-      setStatus('live');
-      statusRef.current = 'live';
-
-      // Join the camera signaling room as soon as the device id exists — not
-      // after getUserMedia resolves. A permission prompt or superseded start
-      // must never hide us from Production's pending offer/retry requests.
-      // Viewers that arrive while capture is still warming up are parked in
-      // pendingPeersRef and flushed by startCamera once media is live.
-      joinCameraRoom();
-
-      if (!timerRef.current) {
-        setElapsed(0);
-        timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000);
-      }
-
-      refreshCameras();
-
-      const current = streamRef.current;
-      const hasLiveVideo = current && current.getVideoTracks().some((t) => t.readyState === 'live');
-      if (!hasLiveVideo || isNewDevice || lastAppliedSettingsKeyRef.current !== settingsKeyRef.current) {
-        // Mark settings as applied for this start attempt so the settings-change
-        // effect doesn't supersede the initial registration start.
-        lastAppliedSettingsKeyRef.current = settingsKeyRef.current;
-        await startCamera();
-      }
-      if (!mountedRef.current || deviceIdRef.current !== device_id) return;
-
-      // Flush any viewers that joined while we were registering/warming up
-      if (pendingPeersRef.current.size > 0) {
-        const queued = [...pendingPeersRef.current];
-        pendingPeersRef.current.clear();
-        queued.forEach((peerId) => handlePeerJoined({ peerId }));
-      }
-    };
-    devSock.on('device:registered', onRegistered);
-
-    devSock.on('device:error', ({ message } = {}) => {
-      setStatus('error');
-      console.error('[Camera] Device error:', message);
-    });
-
-    devSock.on('tally-update', ({ pgmId, pvwId } = {}) => {
-      if (pgmId && pgmId === deviceIdRef.current) setTally('pgm');
-      else if (pvwId && pvwId === deviceIdRef.current) setTally('pvw');
-      else setTally('off');
-    });
-
-    devSock.on('disconnect', (reason) => {
-      console.warn('[Camera] Device socket disconnected:', reason);
-      if (statusRef.current === 'live') setStatus('reconnecting');
-    });
-
-    // Signaling events
-    const onSigConnect = () => {
-      console.log('[Camera] Signaling connected, joining room:', deviceIdRef.current);
-      joinCameraRoom();
-    };
-    const onSigPeerJoined = ({ peerId } = {}) => { if (peerId) handlePeerJoined({ peerId }); };
-    const onSigNeedOffer = ({ fromId } = {}) => { if (fromId) handlePeerJoined({ peerId: fromId }); };
-    const onSigRoomPeers = ({ peers } = {}) => {
-      if (Array.isArray(peers)) peers.forEach((peerId) => handlePeerJoined({ peerId }));
-    };
-    const onSigDisconnect = (reason) => console.warn('[Camera] Signaling disconnected, reconnecting:', reason);
-
-    sigSock.on('connect', onSigConnect);
-    sigSock.on('peer-joined', onSigPeerJoined);
-    sigSock.on('need-offer', onSigNeedOffer);
-    sigSock.on('room-peers', onSigRoomPeers);
-    sigSock.on('answer', handleAnswer);
-    sigSock.on('ice-candidate', handleIceCandidate);
-    sigSock.on('peer-left', handlePeerLeft);
-    sigSock.on('disconnect', onSigDisconnect);
-    sigSock.on('connect_error', (err) => console.warn('[Camera] Signaling socket error:', err?.message));
-
-    return () => {
-      mountedRef.current = false;
-      startSeqRef.current += 1; // cancel any in-flight camera acquisition
+    const cleanupSession = () => {
+      cancelled = true;
+      isPublishingRef.current = false;
+      setIsPublishing(false);
+      startSeqRef.current += 1;
       if (restartTimerRef.current) { clearTimeout(restartTimerRef.current); restartTimerRef.current = null; }
-      devSock.removeAllListeners();
-      sigSock.removeAllListeners();
-      devSock.disconnect();
-      sigSock.disconnect();
-      deviceSocketRef.current = null;
-      sigSocketRef.current = null;
+      if (tokenRefreshTimerRef.current) { clearTimeout(tokenRefreshTimerRef.current); tokenRefreshTimerRef.current = null; }
+      if (statsTimerRef.current) { clearInterval(statsTimerRef.current); statsTimerRef.current = null; }
       if (heartbeatRef.current) { clearInterval(heartbeatRef.current); heartbeatRef.current = null; }
       if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+      releaseWakeLock();
+
+      if (devSock) {
+        try { if (devSock.connected) devSock.emit('stream:stop'); } catch (_) {}
+        devSock.removeAllListeners();
+        devSock.disconnect();
+      }
+      if (sigSock) {
+        sigSock.removeAllListeners();
+        sigSock.disconnect();
+      }
+      deviceSocketRef.current = null;
+      sigSocketRef.current = null;
+      sessionTokenRef.current = '';
+
       if (renderLoopRef.current) {
         if (typeof renderLoopRef.current === 'number') cancelAnimationFrame(renderLoopRef.current);
         else if (renderLoopRef.current.type === 'rvfc' && renderLoopRef.current.el?.cancelVideoFrameCallback) {
@@ -1209,12 +1438,19 @@ export default function Camera() {
         }
         renderLoopRef.current = null;
       }
-      peersRef.current.forEach((pc) => { try { closePeer(pc); } catch (_) {} });
+      peersRef.current.forEach((pc) => {
+        if (pc.__disconnectTimer) clearTimeout(pc.__disconnectTimer);
+        try { closePeer(pc); } catch (_) {}
+      });
       peersRef.current.clear();
+      peerStatsPrevRef.current.clear();
+      abrStateRef.current.clear();
+      abrBitrateRef.current.clear();
       iceQueuesRef.current.clear();
       pendingPeersRef.current.clear();
       offerInFlightRef.current.clear();
       lastOfferSentRef.current.clear();
+      relayFallbackUsedRef.current.clear();
       remoteAudioTracksRef.current.clear();
       stopMediaStream(rawStreamRef.current);
       if (streamRef.current && streamRef.current !== rawStreamRef.current) stopMediaStream(streamRef.current);
@@ -1227,24 +1463,374 @@ export default function Camera() {
       }
       if (audioRef.current) audioRef.current.srcObject = null;
     };
-  }, [token, startCamera, handlePeerJoined, handleAnswer, handleIceCandidate, handlePeerLeft, refreshCameras]);
 
-  // ── Heartbeat every 5s ──
+    const scheduleTokenRefresh = (expiresAt) => {
+      if (tokenRefreshTimerRef.current) clearTimeout(tokenRefreshTimerRef.current);
+      const msUntilRefresh = Math.max(60_000, (expiresAt - Date.now()) - 5 * 60_000);
+      tokenRefreshTimerRef.current = setTimeout(async () => {
+        if (cancelled || !sessionTokenRef.current) return;
+        try {
+          const r = await fetch(`${URL}/api/devices/pair/refresh`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${sessionTokenRef.current}` },
+          });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const data = await r.json();
+          if (cancelled || !data?.session_token) return;
+          sessionTokenRef.current = data.session_token;
+          sessionExpiryRef.current = data.expires_at || (Date.now() + 3600_000);
+          if (devSock) devSock.auth = { token: data.session_token };
+          if (sigSock) sigSock.auth = { token: data.session_token };
+          scheduleTokenRefresh(sessionExpiryRef.current);
+        } catch (err) {
+          console.warn('[Camera] Session refresh warning:', err?.message || err);
+        }
+      }, msUntilRefresh);
+    };
+
+    const bootstrap = async () => {
+      setStatus('pairing');
+      setErrorDetail('');
+      try {
+        const res = await fetch(`${URL}/api/devices/pair`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        const pairData = await res.json().catch(() => ({}));
+        if (!res.ok || !pairData.session_token) {
+          if (!cancelled) {
+            setErrorDetail(pairData.error || `Pairing failed (HTTP ${res.status})`);
+            setStatus('error');
+          }
+          return;
+        }
+        if (cancelled) return;
+
+        sessionTokenRef.current = pairData.session_token;
+        sessionExpiryRef.current = pairData.expires_at || (Date.now() + 3600_000);
+        maxPeersRef.current = pairData.max_peers || 3;
+        deviceIdRef.current = pairData.device_id;
+        setDeviceId(pairData.device_id);
+        setDeviceName(pairData.device_name || '');
+        scheduleTokenRefresh(sessionExpiryRef.current);
+
+        // Pre-warm camera preview immediately (does NOT start transmitting yet)
+        startCamera();
+
+        const authOpts = {
+          ...SOCKET_OPTS,
+          auth: (cb) => cb({ token: sessionTokenRef.current }),
+        };
+        devSock = io(`${URL}/devices`, authOpts);
+        sigSock = io(`${URL}/signaling`, authOpts);
+        deviceSocketRef.current = devSock;
+        sigSocketRef.current = sigSock;
+
+        const joinCameraRoomIfPublishing = () => {
+          const did = deviceIdRef.current;
+          if (!did || !sigSock.connected || !isPublishingRef.current) return;
+          sigSock.emit('join-room', { roomId: `camera-${did}` });
+        };
+
+        devSock.on('connect', () => {
+          setStatus((s) => (s === 'camera-error' ? s : 'registering'));
+          devSock.emit('device:register', {});
+        });
+
+        devSock.on('connect_error', (err) => {
+          console.warn('[Camera] Device socket error:', err?.message);
+          if (/expired|invalid|revoked/i.test(err?.message || '')) {
+            setErrorDetail(err.message);
+            setStatus('error');
+          } else if (statusRef.current === 'ready') {
+            setStatus('reconnecting');
+          }
+        });
+
+        devSock.on('device:registered', async ({ device_id, device_name, max_peers } = {}) => {
+          if (!device_id || cancelled) return;
+          deviceIdRef.current = device_id;
+          setDeviceId(device_id);
+          if (device_name) setDeviceName(device_name);
+          if (max_peers) maxPeersRef.current = max_peers;
+          setStatus((s) => (s === 'camera-error' ? s : 'ready'));
+          if (statusRef.current !== 'camera-error') statusRef.current = 'ready';
+          refreshCameras();
+
+          // If we reconnected after a network drop while actively streaming, re-announce & rejoin
+          if (isPublishingRef.current) {
+            const outSettings = typeof trackRef.current?.getSettings === 'function' ? trackRef.current.getSettings() : {};
+            const profile = getProfile(settingsRef.current.resolution);
+            devSock.emit('stream:start', {
+              resolution: outSettings.width && outSettings.height ? `${outSettings.width}x${outSettings.height}` : `${profile.width}x${profile.height}`,
+              fps: Math.round(outSettings.frameRate || settingsRef.current.frameRate || 30),
+              bitrate: Math.round(profile.startBitrate / 1000),
+              codec: 'H264',
+            });
+            joinCameraRoomIfPublishing();
+          }
+        });
+
+        devSock.on('device:error', ({ message } = {}) => {
+          setErrorDetail(message || 'Device registration failed');
+          setStatus('error');
+          console.error('[Camera] Device error:', message);
+        });
+
+        devSock.on('tally-update', ({ pgmId, pvwId } = {}) => {
+          if (pgmId && pgmId === deviceIdRef.current) setTally('pgm');
+          else if (pvwId && pvwId === deviceIdRef.current) setTally('pvw');
+          else setTally('off');
+        });
+
+        devSock.on('disconnect', (reason) => {
+          console.warn('[Camera] Device socket disconnected:', reason);
+          if (statusRef.current === 'ready') setStatus('reconnecting');
+          if (isPublishingRef.current) setStreamPhase('reconnecting');
+        });
+
+        sigSock.on('connect', () => {
+          console.log('[Camera] Signaling connected:', deviceIdRef.current);
+          joinCameraRoomIfPublishing();
+        });
+        sigSock.on('peer-joined', ({ peerId } = {}) => { if (peerId && isPublishingRef.current) handlePeerJoined({ peerId }); });
+        sigSock.on('need-offer', ({ fromId } = {}) => { if (fromId && isPublishingRef.current) handlePeerJoined({ peerId: fromId }); });
+        sigSock.on('room-peers', ({ peers } = {}) => {
+          if (Array.isArray(peers) && isPublishingRef.current) peers.forEach((peerId) => handlePeerJoined({ peerId }));
+        });
+        sigSock.on('answer', handleAnswer);
+        sigSock.on('ice-candidate', handleIceCandidate);
+        sigSock.on('peer-left', handlePeerLeft);
+        sigSock.on('signaling:error', ({ message } = {}) => {
+          console.warn('[Camera] Signaling error:', message);
+          setErrorDetail(message || 'Signaling authorization error');
+        });
+        sigSock.on('disconnect', (reason) => {
+          console.warn('[Camera] Signaling disconnected, reconnecting:', reason);
+          if (isPublishingRef.current) setStreamPhase('reconnecting');
+        });
+        sigSock.on('connect_error', (err) => console.warn('[Camera] Signaling socket error:', err?.message));
+      } catch (err) {
+        if (!cancelled) {
+          setErrorDetail(err?.message || 'Unable to reach studio server');
+          setStatus('error');
+        }
+      }
+    };
+
+    bootstrap();
+    return cleanupSession;
+  }, [token, startCamera, handlePeerJoined, handleAnswer, handleIceCandidate, handlePeerLeft, refreshCameras, releaseWakeLock]);
+
+  // ── Network switch (Wi-Fi <-> 4G/5G), visibility & unload lifecycle ──
   useEffect(() => {
-    if (status !== 'live') return undefined;
+    const triggerNetworkRecovery = () => {
+      if (!isPublishingRef.current) return;
+      console.log('[Camera] Network change detected — restarting ICE and refreshing signaling');
+      setStreamPhase('reconnecting');
+      getIceConfig({ token: sessionTokenRef.current, forceRefresh: true }).catch(() => {});
+      if (sigSocketRef.current && !sigSocketRef.current.connected) {
+        try { sigSocketRef.current.connect(); } catch (_) {}
+      }
+      if (deviceSocketRef.current && !deviceSocketRef.current.connected) {
+        try { deviceSocketRef.current.connect(); } catch (_) {}
+      }
+      peersRef.current.forEach((pc, peerId) => {
+        if (pc && pc.connectionState !== 'closed') {
+          sendIceRestartOffer(peerId, pc);
+        }
+      });
+    };
+
+    const onOnline = () => {
+      setLiveStats((prev) => ({ ...prev, isOnline: true }));
+      triggerNetworkRecovery();
+    };
+    const onOffline = () => {
+      setLiveStats((prev) => ({ ...prev, isOnline: false }));
+      if (isPublishingRef.current) setStreamPhase('reconnecting');
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && isPublishingRef.current) {
+        requestWakeLock();
+      }
+    };
+    const onPageHide = () => {
+      try {
+        if (deviceSocketRef.current?.connected) deviceSocketRef.current.emit('stream:stop');
+      } catch (_) {}
+      releaseWakeLock();
+    };
+
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    conn?.addEventListener?.('change', triggerNetworkRecovery);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      conn?.removeEventListener?.('change', triggerNetworkRecovery);
+    };
+  }, [sendIceRestartOffer, requestWakeLock, releaseWakeLock]);
+
+  // ── WebRTC getStats() Telemetry & Adaptive Bitrate Loop (every 2s) ──
+  useEffect(() => {
+    if (!isPublishing) {
+      if (statsTimerRef.current) { clearInterval(statsTimerRef.current); statsTimerRef.current = null; }
+      return undefined;
+    }
+
+    const tick = async () => {
+      if (!mountedRef.current || !isPublishingRef.current) return;
+      const peers = [...peersRef.current.entries()];
+      if (peers.length === 0) {
+        latestTelemetryRef.current = { bitrateKbps: 0, fps: 0, rttMs: 0, packetLossPct: 0, transportKey: '', bytesSent: 0, connected: false };
+        setStreaming(false);
+        setStreamPhase('waiting');
+        return;
+      }
+
+      const profile = getProfile(settingsRef.current.resolution);
+      let totalBitrateKbps = 0;
+      let totalBytesSent = 0;
+      let bestFps = 0;
+      let worstRttMs = 0;
+      let worstLossPct = 0;
+      let anyConnected = false;
+      let anyRelay = false;
+      let transportLabel = '';
+      let transportKey = '';
+      let outW = 0;
+      let outH = 0;
+      let targetKbps = Math.round(profile.startBitrate / 1000);
+
+      for (const [peerId, pc] of peers) {
+        if (!pc || pc.connectionState === 'closed') continue;
+        if (pc.connectionState === 'connected') anyConnected = true;
+        try {
+          const prev = peerStatsPrevRef.current.get(peerId) || null;
+          const st = await collectPeerStats(pc, prev);
+          if (!st) continue;
+          peerStatsPrevRef.current.set(peerId, st.nextPrevState);
+
+          totalBitrateKbps += st.bitrateKbps;
+          totalBytesSent += st.bytesSent;
+          bestFps = Math.max(bestFps, st.fps);
+          worstRttMs = Math.max(worstRttMs, st.rttMs);
+          worstLossPct = Math.max(worstLossPct, st.packetLossPct);
+          if (st.isRelay) anyRelay = true;
+          if (!transportLabel || st.isRelay) {
+            transportLabel = st.transportLabel;
+            transportKey = st.transportKey;
+          }
+          if (st.frameWidth > 0) { outW = st.frameWidth; outH = st.frameHeight; }
+
+          const curBps = abrBitrateRef.current.get(peerId) || profile.startBitrate;
+          if (adaptiveBitrateRef.current && pc.connectionState === 'connected') {
+            const decision = computeAdaptiveBitrate(
+              { ...profile, maxFps: settingsRef.current.frameRate || 30 },
+              curBps,
+              st,
+              abrStateRef.current.get(peerId)
+            );
+            abrStateRef.current.set(peerId, decision.nextState);
+            if (decision.changed) {
+              abrBitrateRef.current.set(peerId, decision.bitrateBps);
+              applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
+                resolution: settingsRef.current.resolution,
+                fps: decision.maxFramerate,
+                maxBitrate: decision.bitrateBps,
+                scaleResolutionDownBy: decision.scaleResolutionDownBy,
+              });
+            }
+            targetKbps = Math.round(decision.bitrateBps / 1000);
+          } else {
+            targetKbps = Math.round(curBps / 1000);
+          }
+        } catch (_) {}
+      }
+
+      const confirmedLive = anyConnected && totalBytesSent > 0;
+      const nextPhase = confirmedLive ? 'live' : (anyConnected ? 'connecting' : 'reconnecting');
+      setStreaming(confirmedLive);
+      setStreamPhase(nextPhase);
+      latestTelemetryRef.current = {
+        bitrateKbps: totalBitrateKbps,
+        fps: bestFps,
+        rttMs: worstRttMs,
+        packetLossPct: worstLossPct,
+        transportKey,
+        bytesSent: totalBytesSent,
+        connected: anyConnected,
+      };
+      setLiveStats((prev) => ({
+        ...prev,
+        bitrateKbps: totalBitrateKbps,
+        targetKbps,
+        fps: bestFps,
+        rttMs: worstRttMs,
+        packetLossPct: worstLossPct,
+        transportLabel: transportLabel || (anyRelay ? 'TURN Relay' : ''),
+        transportKey,
+        bytesSent: totalBytesSent,
+        width: outW || prev.width,
+        height: outH || prev.height,
+      }));
+
+      const devSock = deviceSocketRef.current;
+      if (devSock?.connected) {
+        devSock.emit('stream:status', {
+          connected: anyConnected,
+          bytesSent: totalBytesSent,
+          status: nextPhase,
+          bitrate: totalBitrateKbps,
+          fps: bestFps,
+          latency_ms: worstRttMs,
+          packet_loss: worstLossPct,
+          transport: transportKey || (anyRelay ? 'relay' : ''),
+          resolution: outW && outH ? `${outW}x${outH}` : '',
+          viewers: peers.length,
+        });
+      }
+    };
+
+    statsTimerRef.current = setInterval(tick, 2000);
+    tick();
+    return () => {
+      if (statsTimerRef.current) { clearInterval(statsTimerRef.current); statsTimerRef.current = null; }
+    };
+  }, [isPublishing]);
+
+  // ── Heartbeat every 5s (reports real measured WebRTC stats) ──
+  useEffect(() => {
+    if (status !== 'ready') return undefined;
     const send = () => {
       const sock = deviceSocketRef.current;
       if (!sock || !sock.connected) return;
       const rawSettings = typeof rawTrackRef.current?.getSettings === 'function' ? rawTrackRef.current.getSettings() : {};
       const outSettings = typeof trackRef.current?.getSettings === 'function' ? trackRef.current.getSettings() : {};
+      const t = latestTelemetryRef.current;
       const w = rawSettings.width || outSettings.width;
       const h = rawSettings.height || outSettings.height;
-      const fpsVal = rawSettings.frameRate || outSettings.frameRate || 0;
+      const fpsVal = t.fps || rawSettings.frameRate || outSettings.frameRate || 0;
       sock.emit('device:heartbeat', {
-        battery, signal, temperature: -1,
+        battery,
+        signal,
+        temperature: -1,
         resolution: w && h ? `${w}x${h}` : '',
         fps: fpsVal ? Math.round(fpsVal) : 0,
-        bitrate: 0,
+        bitrate: t.bitrateKbps || 0,
+        latency_ms: t.rttMs || 0,
+        packet_loss: t.packetLossPct || 0,
+        transport: t.transportKey || '',
+        streaming: isPublishingRef.current && t.connected,
+        bytesSent: t.bytesSent || 0,
         network_type: (navigator.connection?.effectiveType || '').toUpperCase(),
         ip_address: '',
       });
@@ -1263,11 +1849,44 @@ export default function Camera() {
 
   // ── RENDER ──
 
+  const submitManualToken = (e) => {
+    e.preventDefault();
+    const cleaned = manualToken.trim().toUpperCase();
+    if (!cleaned) return;
+    setParams({ token: cleaned }, { replace: true });
+    setToken(cleaned);
+  };
+
   if (status === 'no-token') return (
     <div style={styles.errorPage}>
-      <div style={styles.errorIcon}>🔗</div>
-      <h2 style={styles.errorTitle}>No Pairing Token</h2>
-      <p style={styles.errorText}>Scan the QR code from the Devices tab to connect this phone as a camera.</p>
+      <div style={styles.errorIcon}>📱</div>
+      <h2 style={styles.errorTitle}>Mobile Live Camera</h2>
+      <p style={styles.errorText}>
+        Stream directly from Chrome or Safari over 4G/5G — no app installation required. Enter the pairing code from Devices or scan the QR code.
+      </p>
+      {!window.isSecureContext && (
+        <div style={{ marginTop: 14, padding: '10px 14px', borderRadius: 10, background: 'rgba(245,158,11,0.14)', border: '1px solid rgba(245,158,11,0.45)', color: '#fcd34d', fontSize: '.8rem', maxWidth: 340, textAlign: 'center', lineHeight: 1.45 }}>
+          HTTPS is required on mobile browsers for camera and microphone access. Open the secure HTTPS studio link.
+        </div>
+      )}
+      <form onSubmit={submitManualToken} style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 18, width: '100%', maxWidth: 320 }}>
+        <input
+          type="text"
+          value={manualToken}
+          onChange={(e) => setManualToken(e.target.value.toUpperCase())}
+          placeholder="Enter pairing code"
+          autoCapitalize="characters"
+          autoCorrect="off"
+          spellCheck={false}
+          style={{ padding: '12px 14px', borderRadius: 12, border: '1px solid rgba(255,255,255,0.2)', background: 'rgba(255,255,255,0.06)', color: '#fff', fontSize: '1rem', fontFamily: 'Consolas, monospace', letterSpacing: 2, textAlign: 'center' }}
+        />
+        <button
+          type="submit"
+          style={{ padding: '13px 22px', borderRadius: 12, border: 'none', background: '#0ea5e9', color: '#fff', fontWeight: 700, fontSize: '.95rem', cursor: 'pointer' }}
+        >
+          Connect Camera
+        </button>
+      </form>
     </div>
   );
 
@@ -1275,24 +1894,31 @@ export default function Camera() {
     <div style={styles.errorPage}>
       <div style={styles.errorIcon}>❌</div>
       <h2 style={styles.errorTitle}>Pairing Failed</h2>
-      <p style={styles.errorText}>Invalid or expired token. Generate a new QR code from the Devices tab.</p>
+      <p style={styles.errorText}>{errorDetail || 'Invalid or expired token. Generate a new QR code from the Devices tab.'}</p>
+      <button
+        type="button"
+        onClick={() => { setToken(''); setParams({}, { replace: true }); setStatus('no-token'); }}
+        style={{ marginTop: 18, padding: '12px 22px', borderRadius: 12, border: '1px solid rgba(255,255,255,.25)', background: 'rgba(255,255,255,.08)', color: '#f8fafc', fontWeight: 700, fontSize: '.9rem', cursor: 'pointer' }}
+      >
+        Enter another code
+      </button>
     </div>
   );
 
   if (status === 'camera-error') return (
     <div style={styles.errorPage}>
       <div style={styles.errorIcon}>📷</div>
-      <h2 style={styles.errorTitle}>Camera Access Denied</h2>
+      <h2 style={styles.errorTitle}>Camera Access Required</h2>
       <p style={styles.errorText}>
-        {window.isSecureContext
+        {errorDetail || (window.isSecureContext
           ? 'Please allow camera and microphone permissions, then retry.'
-          : 'Camera access needs HTTPS on phones. Open the secure tunnel link from the QR code.'}
+          : 'Camera access needs HTTPS on phones. Open the secure HTTPS link from the QR code.')}
       </p>
       <button
         type="button"
         onClick={() => {
-          setStatus('live');
-          statusRef.current = 'live';
+          setStatus(deviceIdRef.current ? 'ready' : 'registering');
+          statusRef.current = deviceIdRef.current ? 'ready' : 'registering';
           lastAppliedSettingsKeyRef.current = '';
           startCamera();
         }}
@@ -1304,6 +1930,14 @@ export default function Camera() {
   );
 
   const tallyBorder = tally === 'pgm' ? '6px solid #ef4444' : tally === 'pvw' ? '6px solid #22c55e' : 'none';
+  const phaseConfig = {
+    standby: { label: 'PREVIEW READY', bg: 'rgba(15,23,42,.75)', dot: '#38bdf8', border: 'rgba(56,189,248,.4)' },
+    waiting: { label: 'WAITING FOR STUDIO', bg: 'rgba(180,83,9,.6)', dot: '#fbbf24', border: 'rgba(251,191,36,.45)' },
+    connecting: { label: 'CONNECTING…', bg: 'rgba(30,64,175,.65)', dot: '#60a5fa', border: 'rgba(96,165,250,.45)' },
+    live: { label: liveStats.transportLabel ? `LIVE · ${liveStats.transportLabel}` : 'LIVE', bg: 'rgba(220,38,38,.78)', dot: '#fff', border: 'rgba(248,113,113,.6)' },
+    reconnecting: { label: 'RECONNECTING…', bg: 'rgba(180,83,9,.75)', dot: '#fde047', border: 'rgba(250,204,21,.5)' },
+    error: { label: 'STREAM ERROR', bg: 'rgba(153,27,27,.8)', dot: '#fca5a5', border: 'rgba(248,113,113,.5)' },
+  }[streamPhase] || { label: 'PREVIEW', bg: 'rgba(0,0,0,.6)', dot: '#94a3b8', border: 'rgba(255,255,255,.15)' };
 
   return (
     <div style={{ ...styles.container, border: tallyBorder, boxSizing: 'border-box' }}>
@@ -1342,35 +1976,64 @@ export default function Camera() {
 
       {/* Top HUD */}
       <div style={styles.topHud}>
-        <div style={styles.statusBadge}>
-          <div style={{ width: 8, height: 8, borderRadius: '50%', background: status === 'live' ? '#22c55e' : '#eab308', animation: status === 'live' ? 'pulse-badge 2s infinite' : 'none' }}></div>
-          <span>{status === 'live' ? 'CONNECTED' : status.toUpperCase()}</span>
+        <div style={{ ...styles.statusBadge, background: phaseConfig.bg, border: `1px solid ${phaseConfig.border}` }}>
+          <div style={{ width: 8, height: 8, borderRadius: '50%', background: phaseConfig.dot }}></div>
+          <span>{phaseConfig.label}</span>
         </div>
         {deviceName && <span style={styles.deviceLabel}>{deviceName}</span>}
-        {streaming && <span style={{ ...styles.statusBadge, background: 'rgba(239,68,68,.6)', border: '1px solid rgba(239,68,68,.4)' }}>🔴 STREAMING · {viewers} viewer{viewers !== 1 ? 's' : ''}</span>}
+        {streaming && (
+          <span style={{ ...styles.statusBadge, background: 'rgba(0,0,0,.55)', border: '1px solid rgba(255,255,255,.15)' }}>
+            {viewers} viewer{viewers !== 1 ? 's' : ''}
+          </span>
+        )}
+        {!liveStats.isOnline && (
+          <span style={{ ...styles.statusBadge, background: 'rgba(180,83,9,.85)', border: '1px solid rgba(251,191,36,.6)', color: '#fef3c7' }}>
+            OFFLINE
+          </span>
+        )}
         {detectedBrand && brandInfo[detectedBrand] && (
           <span style={{ ...styles.statusBadge, background: `${brandInfo[detectedBrand].color}33`, border: `1px solid ${brandInfo[detectedBrand].color}66`, color: brandInfo[detectedBrand].color }}>
             {brandInfo[detectedBrand].icon} {brandInfo[detectedBrand].name}
           </span>
         )}
-        
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 12, alignItems: 'center' }}>
-          {status === 'live' && <span style={styles.timer}>{fmtTime(elapsed)}</span>}
+
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 10, alignItems: 'center' }}>
+          {isPublishing && <span style={styles.timer}>{fmtTime(elapsed)}</span>}
         </div>
       </div>
 
       {/* Stats Bar */}
-      {status === 'live' && (
+      {(status === 'ready' || status === 'reconnecting') && (
         <div style={styles.statsBar}>
-          <span>🔋 {battery >= 0 ? battery + '%' : '—'}</span>
-          <span>📶 {signal >= 0 ? signal + '%' : '—'}</span>
-          <span>📐 {resolution}</span>
-          <span>🌐 {(navigator.connection?.effectiveType || '—').toUpperCase()}</span>
+          <span>{resolution}{liveStats.fps > 0 ? ` · ${liveStats.fps} fps` : ''}</span>
+          {isPublishing && <span>{liveStats.bitrateKbps} kbps{adaptiveBitrate && liveStats.targetKbps ? ` / ${liveStats.targetKbps}` : ''}</span>}
+          {isPublishing && liveStats.rttMs > 0 && <span>RTT {liveStats.rttMs}ms</span>}
+          {isPublishing && <span>Loss {liveStats.packetLossPct}%</span>}
+          <span>{detectedOrientation === 'portrait' ? 'Portrait' : 'Landscape'}</span>
+          <span>{battery >= 0 ? `🔋 ${battery}%` : ''}</span>
+          <span>{(navigator.connection?.effectiveType || '').toUpperCase()}</span>
+          {liveStats.hasRelay === false && isPublishing && <span style={{ color: '#fbbf24' }}>STUN only</span>}
+        </div>
+      )}
+
+      {/* Non-fatal warnings (mic denied, transient signaling error) */}
+      {(micWarning || errorDetail) && (
+        <div style={{ position: 'absolute', top: 82, left: 16, right: 16, zIndex: 15, display: 'flex', flexDirection: 'column', gap: 6, pointerEvents: 'none' }}>
+          {micWarning && (
+            <div style={{ background: 'rgba(180,83,9,0.85)', color: '#fef3c7', padding: '8px 12px', borderRadius: 10, fontSize: '.76rem', fontFamily: 'system-ui, sans-serif', border: '1px solid rgba(251,191,36,0.4)' }}>
+              {micWarning}
+            </div>
+          )}
+          {errorDetail && (
+            <div style={{ background: 'rgba(153,27,27,0.88)', color: '#fee2e2', padding: '8px 12px', borderRadius: 10, fontSize: '.76rem', fontFamily: 'system-ui, sans-serif', border: '1px solid rgba(248,113,113,0.45)' }}>
+              {errorDetail}
+            </div>
+          )}
         </div>
       )}
 
       {/* Vertical Zoom Slider (Right Edge) */}
-      {zoomRange.max > 1 && status === 'live' && (
+      {zoomRange.max > 1 && (status === 'ready' || status === 'reconnecting') && (
         <div style={styles.verticalZoomContainer}>
           <span style={styles.verticalZoomLabel}>{zoom.toFixed(1)}x</span>
           <input 
@@ -1389,8 +2052,36 @@ export default function Camera() {
 
       {/* Bottom Controls */}
       <div style={styles.controlsArea}>
-        
-        {/* Zoom Slider has been moved to the right edge */}
+        {/* Primary Start / Stop Streaming Action */}
+        <div style={{ display: 'flex', justifyContent: 'center', padding: '0 16px 8px' }}>
+          <button
+            type="button"
+            onClick={isPublishing ? stopStreaming : startStreaming}
+            disabled={status === 'pairing' || status === 'registering' || !deviceId}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              minWidth: 220,
+              padding: '13px 26px',
+              borderRadius: 999,
+              border: isPublishing ? '2px solid rgba(248,113,113,.85)' : '2px solid rgba(56,189,248,.6)',
+              background: isPublishing ? '#dc2626' : '#0ea5e9',
+              color: '#fff',
+              fontSize: '.95rem',
+              fontWeight: 800,
+              letterSpacing: 0.6,
+              fontFamily: 'system-ui, sans-serif',
+              cursor: (!deviceId || status === 'pairing' || status === 'registering') ? 'not-allowed' : 'pointer',
+              opacity: (!deviceId || status === 'pairing' || status === 'registering') ? 0.6 : 1,
+              boxShadow: isPublishing ? '0 8px 24px rgba(220,38,38,.45)' : '0 8px 24px rgba(14,165,233,.35)',
+            }}
+          >
+            <span style={{ width: 10, height: 10, borderRadius: isPublishing ? 2 : '50%', background: '#fff' }} />
+            {isPublishing ? 'STOP STREAMING' : 'START STREAMING'}
+          </button>
+        </div>
 
         <div style={styles.controls}>
           <button style={styles.controlBtn} onClick={toggleFullscreen}>
@@ -1457,15 +2148,53 @@ export default function Camera() {
                 ))}
               </div>
 
-              {/* Resolution */}
+              {/* Resolution / Quality Profile */}
               <div style={styles.settingGroup}>
-                <div style={styles.settingLabel}>Resolution</div>
-                {['2160p', '1080p', '720p', '480p'].map(r => (
-                  <div key={r} style={styles.settingRow} onClick={() => setResolution(r)}>
-                    <span>{resMap[r].width}x{resMap[r].height} ({r})</span>
-                    {resolution === r && <span style={styles.checkIcon}>✓</span>}
-                  </div>
-                ))}
+                <div style={styles.settingLabel}>Quality Profile</div>
+                {MOBILE_PROFILE_ORDER.map((r) => {
+                  const prof = STREAM_PROFILES[r];
+                  return (
+                    <div key={r} style={styles.settingRow} onClick={() => setResolution(r)}>
+                      <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>{prof.label} ({prof.width}×{prof.height})</span>
+                        <span style={{ fontSize: '.75rem', color: '#94a3b8' }}>{prof.desc}</span>
+                      </span>
+                      {resolution === r && <span style={styles.checkIcon}>✓</span>}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Network Reliability */}
+              <div style={styles.settingGroup}>
+                <div style={styles.settingLabel}>Mobile Network Reliability</div>
+                <div style={styles.settingRow} onClick={() => setAdaptiveBitrate((v) => !v)}>
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span>Adaptive Bitrate</span>
+                    <span style={{ fontSize: '.75rem', color: '#94a3b8' }}>Automatically lowers bitrate on packet loss or weak 4G/5G</span>
+                  </span>
+                  {adaptiveBitrate && <span style={styles.checkIcon}>✓</span>}
+                </div>
+                <div style={styles.settingRow} onClick={() => {
+                  const next = !forceRelay;
+                  setForceRelay(next);
+                  forceRelayRef.current = next;
+                  if (isPublishingRef.current && sigSocketRef.current?.connected) {
+                    const peers = [...peersRef.current.keys()];
+                    peers.forEach((pid) => {
+                      const pc = peersRef.current.get(pid);
+                      if (pc) cleanupPeer(pid, pc);
+                      relayFallbackUsedRef.current.delete(pid);
+                      handlePeerJoinedRef.current?.({ peerId: pid, useRelayOnly: next, bypassDebounce: true });
+                    });
+                  }
+                }}>
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span>Force TURN Relay (TCP/TLS 443)</span>
+                    <span style={{ fontSize: '.75rem', color: '#94a3b8' }}>Use when carrier CGNAT blocks direct P2P video</span>
+                  </span>
+                  {forceRelay && <span style={styles.checkIcon}>✓</span>}
+                </div>
               </div>
 
               {/* Frame Rate */}
@@ -1867,16 +2596,16 @@ export default function Camera() {
 }
 
 const styles = {
-  container: { position: 'fixed', inset: 0, background: '#000', display: 'flex', flexDirection: 'column' },
+  container: { position: 'fixed', inset: 0, height: '100dvh', background: '#000', display: 'flex', flexDirection: 'column' },
   video: { position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000' },
-  topHud: { position: 'absolute', top: 0, left: 0, right: 0, padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 12, background: 'linear-gradient(180deg, rgba(0,0,0,.7), transparent)', zIndex: 10, flexWrap: 'wrap' },
-  statusBadge: { display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(0,0,0,.6)', padding: '4px 12px', borderRadius: 20, fontSize: '.75rem', fontWeight: 700, color: '#f8fafc', fontFamily: 'system-ui, sans-serif', border: '1px solid rgba(255,255,255,.1)' },
+  topHud: { position: 'absolute', top: 0, left: 0, right: 0, padding: 'calc(10px + env(safe-area-inset-top, 0px)) 14px 10px', display: 'flex', alignItems: 'center', gap: 8, background: 'linear-gradient(180deg, rgba(0,0,0,.75), transparent)', zIndex: 10, flexWrap: 'wrap' },
+  statusBadge: { display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(0,0,0,.6)', padding: '4px 12px', borderRadius: 20, fontSize: '.72rem', fontWeight: 700, color: '#f8fafc', fontFamily: 'system-ui, sans-serif', border: '1px solid rgba(255,255,255,.1)' },
   deviceLabel: { color: '#f8fafc', fontSize: '.85rem', fontWeight: 600, fontFamily: 'system-ui, sans-serif' },
-  timer: { color: '#ef4444', fontSize: '.85rem', fontWeight: 700, fontFamily: 'Consolas, monospace', background: 'rgba(0,0,0,.6)', padding: '4px 12px', borderRadius: 20, border: '1px solid rgba(239,68,68,.3)' },
+  timer: { color: '#ef4444', fontSize: '.82rem', fontWeight: 700, fontFamily: 'Consolas, monospace', background: 'rgba(0,0,0,.65)', padding: '4px 10px', borderRadius: 20, border: '1px solid rgba(239,68,68,.35)' },
   fsBtn: { background: 'rgba(0,0,0,.6)', border: '1px solid rgba(255,255,255,.2)', color: '#fff', borderRadius: 8, padding: '4px 8px', cursor: 'pointer', fontSize: '1rem' },
-  statsBar: { position: 'absolute', top: 52, left: 0, right: 0, padding: '4px 16px', display: 'flex', gap: 16, fontSize: '.7rem', color: '#94a3b8', fontFamily: 'system-ui, sans-serif', zIndex: 10 },
-  
-  controlsArea: { position: 'absolute', bottom: 0, left: 0, right: 0, display: 'flex', flexDirection: 'column', background: 'linear-gradient(0deg, rgba(0,0,0,.8), transparent)', zIndex: 10, paddingBottom: 16 },
+  statsBar: { position: 'absolute', top: 'calc(48px + env(safe-area-inset-top, 0px))', left: 0, right: 0, padding: '4px 14px', display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: '.7rem', color: '#cbd5e1', fontFamily: 'Consolas, monospace', zIndex: 10, textShadow: '0 1px 3px rgba(0,0,0,.9)' },
+
+  controlsArea: { position: 'absolute', bottom: 0, left: 0, right: 0, display: 'flex', flexDirection: 'column', background: 'linear-gradient(0deg, rgba(0,0,0,.88), transparent)', zIndex: 10, paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))', paddingTop: 12 },
   
   verticalZoomContainer: { position: 'absolute', right: 16, top: '50%', transform: 'translateY(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12, background: 'rgba(0,0,0,0.5)', padding: '20px 10px', borderRadius: 30, zIndex: 20, backdropFilter: 'blur(8px)', border: '1px solid rgba(255,255,255,0.1)' },
   verticalZoomLabel: { color: '#fff', fontSize: '.75rem', fontWeight: 700, fontFamily: 'system-ui, sans-serif', textShadow: '0 1px 2px rgba(0,0,0,0.8)' },

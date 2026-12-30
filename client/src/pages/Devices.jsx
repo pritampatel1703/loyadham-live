@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Camera, Plus, Search, QrCode, Link2, Trash2, Battery, Wifi, Monitor, Film,
-  Gauge, Radio, Layers, ExternalLink, Check, Copy, Smartphone,
+  Gauge, Radio, Layers, ExternalLink, Check, Copy, Smartphone, RotateCcw,
 } from 'lucide-react';
 import { devicesApi } from '../api/client';
 import { productionSocket } from '../socket';
@@ -30,6 +30,8 @@ export default function Devices() {
     productionSocket.on('device:online', load);
     productionSocket.on('device:offline', load);
     productionSocket.on('device:heartbeat', load);
+    productionSocket.on('device:streaming', load);
+    productionSocket.on('device:streaming-stopped', load);
     productionSocket.on('device:created', load);
     productionSocket.on('device:deleted', load);
     const id = setInterval(load, 10000);
@@ -38,6 +40,8 @@ export default function Devices() {
       productionSocket.off('device:online', load);
       productionSocket.off('device:offline', load);
       productionSocket.off('device:heartbeat', load);
+      productionSocket.off('device:streaming', load);
+      productionSocket.off('device:streaming-stopped', load);
       productionSocket.off('device:created', load);
       productionSocket.off('device:deleted', load);
       productionSocket.disconnect();
@@ -76,9 +80,21 @@ export default function Devices() {
   const showQR = async (id) => {
     try {
       const d = await devicesApi.qr(id);
-      setQrData(d);
+      setQrData({ ...d, device_id: id });
     } catch (e) {
       toast.error('Failed to generate QR: ' + e.message);
+    }
+  };
+
+  const rotateDeviceToken = async (id) => {
+    if (!confirm('Rotate this pairing code? Any previously shared link or active camera session for this device will be disconnected immediately.')) return;
+    try {
+      const d = await devicesApi.rotateToken(id);
+      setQrData({ ...d, device_id: id });
+      toast.success('Pairing code rotated & old sessions revoked.');
+      load();
+    } catch (e) {
+      toast.error('Failed to rotate code: ' + e.message);
     }
   };
 
@@ -90,13 +106,20 @@ export default function Devices() {
     }
   };
 
-  const copyVmixLink = (id) => {
-    const url = `${window.location.origin}/output/${id}`;
-    const done = () => { setCopiedId(id); window.setTimeout(() => setCopiedId(null), 1800); };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(url).then(() => { done(); toast.success('vMix link copied', { title: 'Paste into a vMix Web Browser input' }); }).catch(() => toast.error('Failed to copy.'));
-    } else {
-      toast.error('Clipboard unavailable.');
+  const copyVmixLink = async (id) => {
+    try {
+      const info = await devicesApi.outputLink(id);
+      const url = info.path ? `${window.location.origin}${info.path}` : (info.local_url || info.url);
+      const done = () => { setCopiedId(id); window.setTimeout(() => setCopiedId(null), 1800); };
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        done();
+        toast.success('Authenticated OBS / vMix link copied', { title: 'Short-lived isolated Browser Source URL (valid 12h)' });
+      } else {
+        toast.error('Clipboard unavailable.');
+      }
+    } catch (e) {
+      toast.error('Failed to generate output link: ' + e.message);
     }
   };
 
@@ -179,7 +202,9 @@ export default function Devices() {
                     <h3>{d.name || 'Untitled camera'}</h3>
                     <p>{d.label || d.group_name || 'Default group'}{d.device_model ? ` · ${d.device_model}` : ''}</p>
                   </div>
-                  <StatusBadge tone={d.is_online ? 'on' : 'neutral'}>{d.is_online ? 'Online' : 'Offline'}</StatusBadge>
+                  <StatusBadge tone={d.is_streaming ? 'live' : d.is_online ? 'on' : 'neutral'} pulse={Boolean(d.is_streaming)}>
+                    {d.is_streaming ? `Live${d.transport_type === 'relay' ? ' · TURN' : d.transport_type ? ' · P2P' : ''}` : d.is_online ? 'Preview' : 'Offline'}
+                  </StatusBadge>
                 </div>
 
                 <div className="dev-card-tags">
@@ -208,7 +233,7 @@ export default function Devices() {
                   <button type="button" className="btn btn-sm" onClick={() => showQR(d.id)}><QrCode size={14} /> QR pair</button>
                   <button type="button" className={`btn btn-sm ${copiedId === d.id ? 'is-copied' : ''}`} onClick={() => copyVmixLink(d.id)}>
                     {copiedId === d.id ? <Check size={14} /> : <Link2 size={14} />}
-                    {copiedId === d.id ? 'Copied' : 'vMix link'}
+                    {copiedId === d.id ? 'Copied' : 'OBS / vMix'}
                   </button>
                   <button type="button" className="pp-icon-btn dev-delete" onClick={() => delDevice(d.id, d.name)} aria-label={`Delete ${d.name}`} title="Delete device"><Trash2 size={15} /></button>
                 </div>
@@ -265,13 +290,19 @@ export default function Devices() {
               <span>{qrData.pairing_token}</span>
               <Copy size={13} />
             </button>
-            <p className="dev-qr-hint">Open the camera app on a phone and scan this code — or enter the pairing token manually.</p>
+            <p className="dev-qr-hint">Scan with your phone camera to open in Chrome or Safari over 4G/5G — no app installation required.</p>
+            {qrData.warning && (
+              <p className="dev-qr-hint" style={{ color: '#fbbf24' }}>{qrData.warning}</p>
+            )}
             {qrData.camera_url && (
               <div className="dev-qr-actions">
                 <a href={qrData.camera_url} className="btn btn-primary" target="_blank" rel="noreferrer">
                   <Smartphone size={15} /> Open camera on this device <ExternalLink size={12} />
                 </a>
                 <button type="button" className="btn btn-sm" onClick={() => copyText(qrData.camera_url, 'Camera link copied')}><Copy size={13} /> Copy camera link</button>
+                {qrData.device_id && (
+                  <button type="button" className="btn btn-sm" onClick={() => rotateDeviceToken(qrData.device_id)}><RotateCcw size={13} /> Rotate code</button>
+                )}
               </div>
             )}
           </div>

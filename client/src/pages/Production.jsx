@@ -194,7 +194,35 @@ export default function Production() {
     load();
     productionSocket.connect();
     productionSocket.on('device:heartbeat', (data) => {
-      setDevices(prev => prev.map(d => d.id === data.device_id ? { ...d, battery_percent: data.battery, signal_quality: data.signal, stream_fps: data.fps, stream_bitrate: data.bitrate, stream_resolution: data.resolution } : d));
+      setDevices(prev => prev.map(d => d.id === data.device_id ? {
+        ...d,
+        battery_percent: data.battery,
+        signal_quality: data.signal,
+        stream_fps: data.fps,
+        stream_bitrate: data.bitrate,
+        stream_resolution: data.resolution,
+        network_type: data.network_type ?? d.network_type,
+        latency_ms: data.latency_ms ?? d.latency_ms,
+        packet_loss: data.packet_loss ?? d.packet_loss,
+        transport_type: data.transport ?? d.transport_type,
+        is_streaming: data.is_streaming ?? d.is_streaming,
+        stream_state: data.stream_state ?? d.stream_state,
+      } : d));
+    });
+    productionSocket.on('device:streaming', (data) => {
+      setDevices(prev => prev.map(d => d.id === data.device_id ? {
+        ...d,
+        is_streaming: Boolean(data.live),
+        stream_state: data.status || 'connecting',
+        transport_type: data.transport ?? d.transport_type,
+        latency_ms: data.latency_ms ?? d.latency_ms,
+        packet_loss: data.packet_loss ?? d.packet_loss,
+        stream_bitrate: data.bitrate ?? d.stream_bitrate,
+        stream_fps: data.fps ?? d.stream_fps,
+      } : d));
+    });
+    productionSocket.on('device:streaming-stopped', (data) => {
+      setDevices(prev => prev.map(d => d.id === data.device_id ? { ...d, is_streaming: false, stream_state: 'standby' } : d));
     });
     productionSocket.on('device:online', load);
     productionSocket.on('device:offline', load);
@@ -265,7 +293,7 @@ export default function Production() {
       rtmpPlayersRef.current = {};
       rtmpInputElsRef.current = {};
       rtmpInputStreamsRef.current = {};
-      ['device:heartbeat','device:online','device:offline','device:created','device:deleted','overlay-update','log:new','atem:state','atem:tally','rtmp:stream-start','rtmp:stream-end'].forEach(event => productionSocket.off(event));
+      ['device:heartbeat','device:streaming','device:streaming-stopped','device:online','device:offline','device:created','device:deleted','overlay-update','log:new','atem:state','atem:tally','rtmp:stream-start','rtmp:stream-end'].forEach(event => productionSocket.off(event));
       productionSocket.disconnect();
     };
   }, []);
@@ -1277,11 +1305,15 @@ export default function Production() {
     productionSocket.emit('overlay-update', next);
   };
 
-  const copyPgmLink = () => {
-    const url = `${window.location.origin}/output/pgm`;
-    navigator.clipboard.writeText(url).then(() => {
-      toast.success(url, { title: 'vMix PGM link copied', duration: 5000 });
-    }).catch(() => toast.error('Could not copy the link — check browser clipboard permissions.'));
+  const copyPgmLink = async () => {
+    try {
+      const tok = await streamsApi.viewerToken('pgm');
+      const url = `${window.location.origin}${tok.path}`;
+      await navigator.clipboard.writeText(url);
+      toast.success(url, { title: 'Authenticated OBS / vMix PGM link copied (valid 12h)', duration: 5000 });
+    } catch (e) {
+      toast.error('Could not generate/copy the link — ' + (e.message || 'check clipboard permissions.'));
+    }
   };
 
   const fullscreenPgm = async () => {
@@ -1959,7 +1991,7 @@ export default function Production() {
             >
               <div className="prd-source-head">
                 <span className="prd-source-name"><Video size={12} /> CAM {index + 1} · {d.name}</span>
-                <span className={`prd-source-state ${d.is_online ? 'is-on' : ''}`}><i aria-hidden="true" /> {d.is_online ? 'Live' : 'Offline'}</span>
+                <span className={`prd-source-state ${d.is_streaming ? 'is-on' : ''}`}><i aria-hidden="true" /> {d.is_streaming ? (d.transport_type === 'relay' ? 'Live · TURN' : 'Live') : d.is_online ? 'Standby' : 'Offline'}</span>
               </div>
               <div className="prd-source-view">
                 {d.is_online ? (
@@ -1972,7 +2004,11 @@ export default function Production() {
                 )}
               </div>
               <div className="prd-source-foot mono">
-                {d.is_online ? (d.stream_resolution ? `${d.stream_resolution}${d.stream_fps ? ` · ${Math.round(d.stream_fps)} fps` : ''}` : 'Connecting to camera…') : 'Waiting for camera'}
+                {d.is_streaming
+                  ? `${d.stream_resolution || 'Live'}${d.stream_fps ? ` · ${Math.round(d.stream_fps)} fps` : ''}${d.stream_bitrate ? ` · ${d.stream_bitrate} kbps` : ''}`
+                  : d.is_online
+                    ? (getLiveVideoTrack(d.id) ? `${d.stream_resolution || 'Connected'}${d.stream_fps ? ` · ${Math.round(d.stream_fps)} fps` : ''}` : 'Preview standby · tap Start on phone')
+                    : 'Waiting for camera'}
               </div>
             </div>
           ))}
@@ -2137,12 +2173,15 @@ export default function Production() {
           <div className="prd-qr">
             <img src={qrData.qr} alt="QR code to pair phone camera" />
             <span className="prd-qr-token mono">{qrData.pairing_token}</span>
-            <p>Scan this QR code with the Loyadham Live mobile app to connect the camera to this switcher.</p>
+            <p>Scan this QR code with your phone camera to stream straight from Chrome or Safari over 4G/5G — no app installation required.</p>
+            {qrData.warning && (
+              <p style={{ color: '#fbbf24', fontSize: '.78rem' }}>{qrData.warning}</p>
+            )}
             {qrData.camera_url && (
               <>
                 <span className="prd-qr-url mono">{qrData.camera_url}</span>
                 <a href={qrData.camera_url} target="_blank" rel="noreferrer" className="pp-cta">
-                  <ExternalLink size={14} /> Open camera locally
+                  <ExternalLink size={14} /> Open browser camera
                 </a>
               </>
             )}

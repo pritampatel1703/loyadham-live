@@ -1,7 +1,14 @@
 const jwt = require('jsonwebtoken');
 const { helpers } = require('../db/database');
+const {
+  JWT_SECRET,
+  extractBearerToken,
+  verifyJwt,
+  verifyCameraSessionToken,
+  verifyViewerToken,
+  isLocalStudioHttpRequest,
+} = require('../services/streamAuth');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'pixelperfect-broadcast-secret-2026';
 const JWT_EXPIRES = '24h';
 
 // Role hierarchy (higher index = more permissions)
@@ -14,24 +21,81 @@ const ROLE_HIERARCHY = {
 };
 
 /**
- * Generate JWT token for a user
+ * Generate JWT token for a studio user
  */
 function generateToken(user) {
   return jwt.sign(
-    { id: user.id, username: user.username, role: user.role },
+    { type: 'user', id: user.id, username: user.username, role: user.role },
     JWT_SECRET,
     { expiresIn: JWT_EXPIRES }
   );
 }
 
 /**
- * Middleware: Bypass authentication for Local Event Mode
+ * Middleware: Authenticate studio operators/admins.
+ * - Verifies Bearer user JWT strictly when provided (never accepts camera/viewer tokens).
+ * - Permits direct loopback requests from the local studio PC ONLY when NODE_ENV !== 'production'
+ *   and ENABLE_STRICT_AUTH !== 'true' and no external proxy/tunnel headers are present.
+ * - Rejects unauthenticated requests arriving over Tailscale Funnel / Cloudflare Tunnel / remote IPs.
  */
 function authenticate(req, res, next) {
-  // === LOCAL RENDERLESS MODE ===
-  // Automatically authenticate every request as Super Admin
-  req.user = { id: 'local-admin', username: 'admin', role: 'super_admin' };
-  next();
+  const token = extractBearerToken(req);
+  if (token) {
+    const payload = verifyJwt(token);
+    if (!payload || (payload.type && payload.type !== 'user') || !payload.role) {
+      return res.status(401).json({ error: 'Invalid or expired authentication token' });
+    }
+    req.user = payload;
+    return next();
+  }
+
+  if (isLocalStudioHttpRequest(req)) {
+    req.user = { id: 'local-admin', username: 'admin', role: 'super_admin', local: true };
+    return next();
+  }
+
+  return res.status(401).json({ error: 'Authentication required' });
+}
+
+/**
+ * Middleware: Allow authenticated studio users, verified short-lived camera publish sessions,
+ * verified short-lived viewer tokens, or direct local studio loopback access (dev only).
+ * Attaches req.streamAuth = { kind: 'user' | 'camera' | 'viewer', ... }.
+ */
+async function authenticateStreamAccess(req, res, next) {
+  try {
+    const token = extractBearerToken(req);
+    if (token) {
+      const camera = await verifyCameraSessionToken(token, helpers);
+      if (camera) {
+        req.streamAuth = { kind: 'camera', device: camera.device, payload: camera.payload };
+        return next();
+      }
+      const viewer = verifyViewerToken(token);
+      if (viewer) {
+        req.streamAuth = { kind: 'viewer', payload: viewer };
+        return next();
+      }
+      const user = verifyJwt(token);
+      if (user && (!user.type || user.type === 'user') && user.role) {
+        req.user = user;
+        req.streamAuth = { kind: 'user', payload: user };
+        return next();
+      }
+      return res.status(401).json({ error: 'Invalid or expired stream session token' });
+    }
+
+    if (isLocalStudioHttpRequest(req)) {
+      req.user = { id: 'local-admin', username: 'admin', role: 'super_admin', local: true };
+      req.streamAuth = { kind: 'user', payload: req.user };
+      return next();
+    }
+
+    return res.status(401).json({ error: 'Authentication required for stream resources' });
+  } catch (err) {
+    console.error('[AUTH] authenticateStreamAccess error:', err);
+    return res.status(500).json({ error: 'Authentication check failed' });
+  }
 }
 
 /**
@@ -53,14 +117,22 @@ function requireRole(minRole) {
  * Middleware: Optional auth (attach user if token present, but don't block)
  */
 function optionalAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const token = authHeader.split(' ')[1];
-      req.user = jwt.verify(token, JWT_SECRET);
-    } catch (_) {}
+  const token = extractBearerToken(req);
+  if (token) {
+    const payload = verifyJwt(token);
+    if (payload && (!payload.type || payload.type === 'user') && payload.role) {
+      req.user = payload;
+    }
   }
   next();
 }
 
-module.exports = { generateToken, authenticate, requireRole, optionalAuth, JWT_SECRET, ROLE_HIERARCHY };
+module.exports = {
+  generateToken,
+  authenticate,
+  authenticateStreamAccess,
+  requireRole,
+  optionalAuth,
+  JWT_SECRET,
+  ROLE_HIERARCHY,
+};

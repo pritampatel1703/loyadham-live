@@ -1,10 +1,10 @@
-// ── WebRTC ICE Configuration & shared media helpers ──
-// Fetches TURN credentials dynamically from the backend (Twilio NTS).
-// Falls back to free STUN/TURN relays if the backend is unreachable.
+// ── WebRTC ICE Configuration, Adaptive Bitrate & shared media helpers ──
+// Fetches short-lived TURN credentials dynamically from the authenticated backend.
+// Never falls back to untrusted hardcoded third-party TURN credentials.
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
-// Minimal fallback (works on same network, no TURN credentials needed)
+// Minimal STUN-only fallback (works on same network / permissive NAT)
 const FALLBACK_ICE = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -14,44 +14,148 @@ const FALLBACK_ICE = {
   iceCandidatePoolSize: 10,
 };
 
-// Cache so we don't hit the API on every peer connection
+// Streaming quality profiles (mobile-first, prioritizing stability over max pixels)
+export const STREAM_PROFILES = {
+  '360p': {
+    id: '360p',
+    label: '360p · Low',
+    desc: 'Weak 4G / data saver',
+    width: 640,
+    height: 360,
+    startBitrate: 600_000,
+    minBitrate: 220_000,
+    maxBitrate: 950_000,
+    maxFps: 30,
+    sdpKbps: 1000,
+  },
+  '480p': {
+    id: '480p',
+    label: '480p · Standard',
+    desc: 'Balanced 4G mobile',
+    width: 854,
+    height: 480,
+    startBitrate: 1_200_000,
+    minBitrate: 400_000,
+    maxBitrate: 2_000_000,
+    maxFps: 30,
+    sdpKbps: 2200,
+  },
+  '720p': {
+    id: '720p',
+    label: '720p · High',
+    desc: 'Recommended for 4G / 5G',
+    width: 1280,
+    height: 720,
+    startBitrate: 2_500_000,
+    minBitrate: 700_000,
+    maxBitrate: 4_000_000,
+    maxFps: 30,
+    sdpKbps: 4200,
+  },
+  '1080p': {
+    id: '1080p',
+    label: '1080p · Full HD',
+    desc: 'Optional · strong 5G / Wi-Fi',
+    width: 1920,
+    height: 1080,
+    startBitrate: 4_000_000,
+    minBitrate: 1_100_000,
+    maxBitrate: 6_500_000,
+    maxFps: 30,
+    sdpKbps: 7000,
+  },
+  '2160p': {
+    id: '2160p',
+    label: '4K · Studio',
+    desc: 'Capture card / Wi-Fi only',
+    width: 3840,
+    height: 2160,
+    startBitrate: 10_000_000,
+    minBitrate: 3_000_000,
+    maxBitrate: 16_000_000,
+    maxFps: 30,
+    sdpKbps: 16500,
+  },
+};
+
+// Cache keyed by bearer token to avoid cross-session leakage
 let cachedConfig = null;
+let cachedKey = '';
 let cacheExpiry = 0;
-let pendingConfigRequest = null;
+let lastTurnMeta = { provider: 'unknown', hasRelay: false, warning: '' };
+const pendingRequests = new Map();
+
+export function getLastTurnInfo() {
+  return { ...lastTurnMeta };
+}
+
+function getDefaultAuthToken() {
+  try {
+    return localStorage.getItem('ag_token') || '';
+  } catch (_) {
+    return '';
+  }
+}
 
 /**
- * Fetches fresh ICE server configuration.
- * Twilio tokens are short-lived (~24h), so we re-fetch when expired.
- * Returns a full RTCConfiguration object.
+ * Fetches fresh ICE server configuration from the authenticated /api/turn endpoint.
+ * Accepts optional { token, forceRefresh, iceTransportPolicy }.
  */
-export async function getIceConfig() {
+export async function getIceConfig(options = {}) {
+  const {
+    token = '',
+    forceRefresh = false,
+    iceTransportPolicy = 'all',
+  } = typeof options === 'object' && options ? options : {};
+
+  const bearer = token || getDefaultAuthToken();
+  const key = bearer ? `tok:${bearer.slice(-16)}` : 'local';
   const now = Date.now();
 
-  // Return cached config if still valid (refresh 5 min before expiry)
-  if (cachedConfig && now < cacheExpiry - 300000) {
-    return cachedConfig;
+  if (!forceRefresh && cachedConfig && cachedKey === key && now < cacheExpiry - 60_000) {
+    return iceTransportPolicy === 'relay'
+      ? { ...cachedConfig, iceTransportPolicy: 'relay' }
+      : { ...cachedConfig };
   }
 
-  // Deduplicate concurrent calls (several peers connecting at once)
-  if (pendingConfigRequest) return pendingConfigRequest;
+  if (!forceRefresh && pendingRequests.has(key)) {
+    const base = await pendingRequests.get(key);
+    return iceTransportPolicy === 'relay'
+      ? { ...base, iceTransportPolicy: 'relay' }
+      : { ...base };
+  }
 
-  pendingConfigRequest = (async () => {
+  const reqPromise = (async () => {
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeout = controller ? setTimeout(() => controller.abort(), 6000) : null;
+      const timeout = controller ? setTimeout(() => controller.abort(), 7000) : null;
+      const headers = {};
+      if (bearer) headers.Authorization = `Bearer ${bearer}`;
       let res;
       try {
-        res = await fetch(`${API_URL}/api/turn`, controller ? { signal: controller.signal } : undefined);
+        res = await fetch(`${API_URL}/api/turn`, {
+          headers,
+          cache: 'no-store',
+          ...(controller ? { signal: controller.signal } : {}),
+        });
       } finally {
         if (timeout) clearTimeout(timeout);
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
-      if (data.iceServers && data.iceServers.length > 0) {
-        cachedConfig = {
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        const hasRelay = Boolean(
+          data.hasRelay ??
+          data.iceServers.some((s) => /turns?:/i.test(Array.isArray(s.urls) ? s.urls.join(',') : String(s.urls || s.url || '')))
+        );
+        lastTurnMeta = {
+          provider: data.provider || (hasRelay ? 'turn' : 'stun-only'),
+          hasRelay,
+          warning: data.warning || '',
+        };
+        const cfg = {
           iceServers: [
-            // Always include Google STUN for fast P2P on same network
             { urls: 'stun:stun.l.google.com:19302' },
             { urls: 'stun:stun1.l.google.com:19302' },
             ...data.iceServers,
@@ -60,51 +164,46 @@ export async function getIceConfig() {
           bundlePolicy: 'max-bundle',
           rtcpMuxPolicy: 'require',
         };
-        // Twilio tokens last ~24h; cache for 12h to be safe
-        cacheExpiry = now + 12 * 60 * 60 * 1000;
-        console.log('[WebRTC] Got fresh TURN credentials');
-        return cachedConfig;
+        // Cache only if relay is present; otherwise retry soon so transient provider hiccups recover.
+        const ttlSec = hasRelay ? Math.max(120, Math.min(Number(data.ttl) || 3600, 43200)) : 60;
+        cachedConfig = cfg;
+        cachedKey = key;
+        cacheExpiry = now + Math.max(60_000, ttlSec * 1000 - 300_000);
+        console.log(`[WebRTC] ICE ready (${lastTurnMeta.provider}, relay=${hasRelay}, ttl=${ttlSec}s)`);
+        return cfg;
       }
     } catch (err) {
+      lastTurnMeta = { provider: 'fallback-stun', hasRelay: false, warning: err.message || 'TURN fetch failed' };
       console.warn('[WebRTC] Could not fetch TURN credentials, using STUN-only fallback:', err.message);
     } finally {
-      pendingConfigRequest = null;
+      pendingRequests.delete(key);
     }
 
-    // Fallback: STUN-only (retry the API on the next peer connection)
-    return FALLBACK_ICE;
+    return { ...FALLBACK_ICE };
   })();
 
-  return pendingConfigRequest;
+  pendingRequests.set(key, reqPromise);
+  const result = await reqPromise;
+  return iceTransportPolicy === 'relay'
+    ? { ...result, iceTransportPolicy: 'relay' }
+    : { ...result };
 }
 
 // ── Shared SDP / sender / receiver helpers ──
 
-/**
- * Return a realistic real-time WebRTC bitrate ceiling (bps) for a given
- * resolution and target frame rate. Keeps 1080p/4K sharp without choking
- * Wi-Fi/4G/TURN links or building encoder/jitter-buffer lag.
- */
-export function getTargetBitrateBps(resolution = '1080p', fps = 30) {
+export function getProfile(resolution = '720p') {
+  return STREAM_PROFILES[resolution] || STREAM_PROFILES['720p'];
+}
+
+export function getTargetBitrateBps(resolution = '720p', fps = 30) {
+  const profile = getProfile(resolution);
   const highFps = Number(fps) >= 45;
-  switch (resolution) {
-    case '480p':
-      return highFps ? 3_500_000 : 2_500_000;
-    case '720p':
-      return highFps ? 7_500_000 : 5_000_000;
-    case '2160p':
-      return highFps ? 24_000_000 : 16_000_000;
-    case '1080p':
-    default:
-      return highFps ? 12_000_000 : 8_000_000;
-  }
+  return highFps ? Math.round(profile.maxBitrate * 1.35) : profile.maxBitrate;
 }
 
 /**
  * Prefer hardware-accelerated H.264 on video transceivers while keeping
- * VP8/VP9/AV1 fallbacks so negotiation never fails on older browsers.
- * Mobile phones and laptops decode/encode H.264 in silicon at 1080p60/4K
- * with drastically lower CPU usage, heat, and latency than software VP8/VP9.
+ * VP8/VP9/AV1 fallbacks so negotiation works across Android Chrome and iOS Safari.
  */
 export function preferVideoCodec(pc, mode = 'sender') {
   if (!pc || typeof pc.getTransceivers !== 'function') return;
@@ -121,8 +220,6 @@ export function preferVideoCodec(pc, mode = 'sender') {
       const mime = String(c.mimeType || '').toLowerCase();
       const fmtp = String(c.sdpFmtpLine || '').toLowerCase();
       if (mime === 'video/h264') {
-        // Put packetization-mode=1 baseline/constrained-baseline first for broad HW support,
-        // while keeping high profile immediately after for 1080p60/4K efficiency.
         if (fmtp.includes('packetization-mode=1')) {
           if (fmtp.includes('profile-level-id=42e0') || fmtp.includes('profile-level-id=4200')) return 0;
           if (fmtp.includes('profile-level-id=6400') || fmtp.includes('profile-level-id=4d00')) return 1;
@@ -133,7 +230,6 @@ export function preferVideoCodec(pc, mode = 'sender') {
       if (mime === 'video/vp8') return 4;
       if (mime === 'video/vp9') return 5;
       if (mime === 'video/av1') return 6;
-      // Keep RTX/RED/ULPFEC close to end or preserved as-is
       if (mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec') return 7;
       return 8;
     };
@@ -152,7 +248,7 @@ export function preferVideoCodec(pc, mode = 'sender') {
  * Strip existing AS/TIAS bandwidth limits and embed a realistic bandwidth hint
  * inside every video media section. Handles both CRLF and LF SDP.
  */
-export function forceSdpBandwidth(sdp, kbps = 12000) {
+export function forceSdpBandwidth(sdp, kbps = 4200) {
   if (typeof sdp !== 'string' || !sdp) return sdp;
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp
@@ -162,22 +258,20 @@ export function forceSdpBandwidth(sdp, kbps = 12000) {
   for (const line of lines) {
     out.push(line);
     if (line.startsWith('m=video')) {
-      out.push(`b=AS:${kbps}`);
+      out.push(`b=AS:${Math.max(250, Math.round(kbps))}`);
     }
   }
   return out.join(eol);
 }
 
 /**
- * Apply smooth, high-FPS encoding parameters to every video sender on a peer
- * connection (or to a single sender if provided).
- * Uses contentHint='motion' and degradationPreference='balanced' so live
- * 1080p/4K cameras do not collapse to a 1-5 fps slideshow under congestion.
+ * Apply encoding parameters to every video sender on a peer connection (or single sender).
  */
 export function applyVideoSenderQuality(target, options = {}) {
   const {
-    maxBitrate = 12_000_000,
+    maxBitrate = 4_000_000,
     maxFramerate = null,
+    scaleResolutionDownBy = 1.0,
     degradationPreference = 'balanced',
     contentHint = 'motion',
   } = options;
@@ -186,10 +280,8 @@ export function applyVideoSenderQuality(target, options = {}) {
   if (!target) return;
   if (typeof target.getSenders === 'function') {
     target.getSenders().forEach((s) => {
-      if (!s) return;
-      if (s.track?.kind === 'video') senders.push(s);
+      if (s?.track?.kind === 'video') senders.push(s);
     });
-    // Include video transceivers whose sender has no local track yet
     if (typeof target.getTransceivers === 'function') {
       target.getTransceivers().forEach((tc) => {
         if (!tc?.sender || tc.sender.track) return;
@@ -209,26 +301,21 @@ export function applyVideoSenderQuality(target, options = {}) {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
       const enc = params.encodings[0];
-      enc.maxBitrate = maxBitrate;
-      enc.scaleResolutionDownBy = 1.0;
+      enc.maxBitrate = Math.max(150_000, Math.round(maxBitrate));
+      enc.scaleResolutionDownBy = Math.max(1.0, scaleResolutionDownBy || 1.0);
       enc.networkPriority = 'high';
       enc.priority = 'high';
       if (maxFramerate) enc.maxFramerate = maxFramerate;
       else delete enc.maxFramerate;
-      // degradationPreference is part of RTCRtpSendParameters in Chromium/Safari
       params.degradationPreference = degradationPreference;
       const result = sender.setParameters(params);
       if (result && typeof result.catch === 'function') result.catch(() => {});
-    } catch (_) {
-      // Older browsers don't support all parameters — ignore individually
-    }
+    } catch (_) {}
   }
 }
 
 /**
- * Configure the receiver jitter buffer for smooth 1080p60/4K playback at low
- * latency. A tiny 80ms buffer prevents packet-reordering drops when large
- * keyframes burst across 10-40+ UDP packets on Wi-Fi or 5G.
+ * Configure the receiver jitter buffer for smooth playback at low latency.
  */
 export function applyReceiverQuality(pc, targetMs = 80) {
   if (!pc || typeof pc.getReceivers !== 'function') return;
@@ -249,8 +336,183 @@ export function applyReceiverQuality(pc, targetMs = 80) {
 }
 
 /**
+ * Collect outbound media & transport telemetry from an active RTCPeerConnection.
+ */
+export async function collectPeerStats(pc, prevState = null) {
+  if (!pc || typeof pc.getStats !== 'function' || pc.connectionState === 'closed') {
+    return null;
+  }
+  const now = Date.now();
+  const report = await pc.getStats();
+
+  let videoOut = null;
+  let audioOut = null;
+  let videoRemoteIn = null;
+  let selectedPair = null;
+  const localCandidates = new Map();
+  const remoteCandidates = new Map();
+
+  report.forEach((stat) => {
+    if (stat.type === 'local-candidate') localCandidates.set(stat.id, stat);
+    else if (stat.type === 'remote-candidate') remoteCandidates.set(stat.id, stat);
+    else if (stat.type === 'outbound-rtp' && !stat.isRemote) {
+      if (stat.kind === 'video' || stat.mediaType === 'video') videoOut = stat;
+      else if (stat.kind === 'audio' || stat.mediaType === 'audio') audioOut = stat;
+    } else if (stat.type === 'remote-inbound-rtp') {
+      if (stat.kind === 'video' || stat.mediaType === 'video') videoRemoteIn = stat;
+    } else if (stat.type === 'candidate-pair' && (stat.selected || (stat.nominated && stat.state === 'succeeded'))) {
+      if (!selectedPair || stat.selected) selectedPair = stat;
+    }
+  });
+
+  const bytesSent = (videoOut?.bytesSent || 0) + (audioOut?.bytesSent || 0);
+  const videoBytesSent = videoOut?.bytesSent || 0;
+  const framesEncoded = videoOut?.framesEncoded || 0;
+  const frameWidth = videoOut?.frameWidth || 0;
+  const frameHeight = videoOut?.frameHeight || 0;
+
+  let bitrateKbps = 0;
+  let fps = 0;
+  if (prevState && prevState.ts && now > prevState.ts) {
+    const dtSec = (now - prevState.ts) / 1000;
+    const dBytes = Math.max(0, bytesSent - (prevState.bytesSent || 0));
+    bitrateKbps = Math.round((dBytes * 8) / dtSec / 1000);
+    if (framesEncoded >= (prevState.framesEncoded || 0)) {
+      fps = Math.round((framesEncoded - (prevState.framesEncoded || 0)) / dtSec);
+    } else {
+      fps = Math.round(videoOut?.framesPerSecond || 0);
+    }
+  } else {
+    fps = Math.round(videoOut?.framesPerSecond || 0);
+  }
+
+  let packetLossPct = 0;
+  if (typeof videoRemoteIn?.fractionLost === 'number') {
+    packetLossPct = Math.round(videoRemoteIn.fractionLost * 1000) / 10;
+  } else if (prevState && videoRemoteIn && typeof videoRemoteIn.packetsLost === 'number' && typeof videoOut?.packetsSent === 'number') {
+    const dLost = Math.max(0, videoRemoteIn.packetsLost - (prevState.packetsLost || 0));
+    const dSent = Math.max(0, videoOut.packetsSent - (prevState.packetsSent || 0));
+    if (dLost + dSent > 0) packetLossPct = Math.round((dLost / (dLost + dSent)) * 1000) / 10;
+  }
+
+  const rttSec = videoRemoteIn?.roundTripTime ?? selectedPair?.currentRoundTripTime ?? 0;
+  const rttMs = rttSec > 0 ? Math.round(rttSec * 1000) : 0;
+  const availableOutgoingBitrate = selectedPair?.availableOutgoingBitrate || 0;
+
+  const localCand = selectedPair ? localCandidates.get(selectedPair.localCandidateId) : null;
+  const remoteCand = selectedPair ? remoteCandidates.get(selectedPair.remoteCandidateId) : null;
+  const candType = localCand?.candidateType || remoteCand?.candidateType || '';
+  const proto = String(localCand?.relayProtocol || localCand?.protocol || '').toUpperCase();
+  const port = localCand?.port || 0;
+  const isRelay = candType === 'relay';
+
+  let transportLabel = 'Connecting';
+  let transportKey = '';
+  if (isRelay) {
+    transportKey = 'relay';
+    const protoDetail = proto ? (port === 443 ? ` (${proto} 443)` : ` (${proto})`) : '';
+    transportLabel = `TURN Relay${protoDetail}`;
+  } else if (candType === 'srflx' || candType === 'prflx') {
+    transportKey = 'srflx';
+    transportLabel = 'STUN P2P';
+  } else if (candType === 'host') {
+    transportKey = 'host';
+    transportLabel = 'Direct P2P';
+  }
+
+  return {
+    ts: now,
+    bytesSent,
+    videoBytesSent,
+    framesEncoded,
+    frameWidth,
+    frameHeight,
+    bitrateKbps,
+    fps,
+    packetLossPct,
+    rttMs,
+    availableOutgoingBitrate,
+    transportKey,
+    transportLabel,
+    isRelay,
+    qualityLimitationReason: videoOut?.qualityLimitationReason || 'none',
+    nextPrevState: {
+      ts: now,
+      bytesSent,
+      framesEncoded,
+      packetsLost: videoRemoteIn?.packetsLost || 0,
+      packetsSent: videoOut?.packetsSent || 0,
+    },
+  };
+}
+
+/**
+ * Adaptive bitrate controller for mobile 4G/5G networks.
+ * Steps down promptly on packet loss / high RTT / BWE drop, and ramps back up slowly.
+ */
+export function computeAdaptiveBitrate(profile, current, stats, state) {
+  const s = state || { badStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: profile.maxFps };
+  const targetBps = current || profile.startBitrate;
+  let nextBps = targetBps;
+  let scaleDown = s.scaleDown || 1.0;
+  let fpsCap = s.fpsCap || profile.maxFps;
+  let action = 'hold';
+
+  const loss = stats.packetLossPct || 0;
+  const rtt = stats.rttMs || 0;
+  const avail = stats.availableOutgoingBitrate || 0;
+
+  const severe = loss >= 8 || rtt >= 550 || (avail > 0 && avail < targetBps * 0.65);
+  const moderate = loss >= 4 || rtt >= 360 || (avail > 0 && avail < targetBps * 0.85);
+  const healthy = loss < 1.5 && (rtt === 0 || rtt < 220) && (avail === 0 || avail > targetBps * 1.15);
+
+  if (severe || moderate) {
+    s.badStreak = (s.badStreak || 0) + 1;
+    s.goodStreak = 0;
+    const factor = severe ? 0.68 : 0.82;
+    nextBps = Math.max(profile.minBitrate, Math.round(targetBps * factor));
+    if (avail > 0 && avail < nextBps) {
+      nextBps = Math.max(profile.minBitrate, Math.round(avail * 0.85));
+    }
+    action = 'down';
+    if (nextBps <= profile.minBitrate * 1.1 && s.badStreak >= 3) {
+      scaleDown = Math.min(2.0, scaleDown < 1.5 ? 1.5 : 2.0);
+      fpsCap = Math.min(fpsCap, 20);
+    }
+  } else if (healthy) {
+    s.goodStreak = (s.goodStreak || 0) + 1;
+    s.badStreak = 0;
+    if (s.goodStreak >= 3) {
+      s.goodStreak = 0;
+      if (scaleDown > 1.0) {
+        scaleDown = scaleDown > 1.5 ? 1.5 : 1.0;
+        action = 'up';
+      } else if (fpsCap < profile.maxFps) {
+        fpsCap = profile.maxFps;
+        action = 'up';
+      } else if (targetBps < profile.maxBitrate) {
+        nextBps = Math.min(profile.maxBitrate, Math.round(targetBps * 1.15));
+        action = 'up';
+      }
+    }
+  } else {
+    s.badStreak = Math.max(0, (s.badStreak || 0) - 1);
+  }
+
+  s.scaleDown = scaleDown;
+  s.fpsCap = fpsCap;
+  return {
+    bitrateBps: nextBps,
+    scaleResolutionDownBy: scaleDown,
+    maxFramerate: fpsCap,
+    action,
+    changed: nextBps !== targetBps || scaleDown !== (state?.scaleDown || 1.0) || fpsCap !== (state?.fpsCap || profile.maxFps),
+    nextState: s,
+  };
+}
+
+/**
  * Attach a MediaStream to a video element and reliably start playback.
- * Handles autoplay rejections, backgrounded tabs and previously attached streams.
  */
 export function attachStreamToVideo(el, stream, { muted = null } = {}) {
   if (!el || !stream) return;
@@ -264,7 +526,6 @@ export function attachStreamToVideo(el, stream, { muted = null } = {}) {
       const p = el.play();
       if (p && typeof p.catch === 'function') {
         p.catch(() => {
-          // Autoplay was blocked or interrupted — retry muted once, then on metadata
           if (!el.muted) {
             el.muted = true;
             el.play().catch(() => {});

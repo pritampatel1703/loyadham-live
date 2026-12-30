@@ -81,6 +81,7 @@ export function findNavItem(pathname) {
 export const QUICK_ACTIONS = [
   { id: 'go-live', label: 'Open Program Output', hint: 'Clean feed for encoders', icon: ExternalLink, path: '/output/pgm', target: '_blank' },
   { id: 'new-event', label: 'Schedule an event', hint: 'Events', icon: CalendarDays, path: '/events' },
+  { id: 'mobile-cam', label: 'Open mobile camera', hint: 'Browser stream · no app', icon: Camera, path: '/camera', target: '_blank' },
   { id: 'add-device', label: 'Pair a camera', hint: 'Devices', icon: Plus, path: '/devices' },
   { id: 'lower-third', label: 'Fire a graphic', hint: 'Graphics Engine', icon: Layers, path: '/graphics' },
   { id: 'restream', label: 'Add a restream destination', hint: 'Restream', icon: Megaphone, path: '/restream' },

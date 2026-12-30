@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useSearchParams, useParams } from 'react-router-dom';
-import { signalingSocket, productionSocket } from '../socket';
+import { signalingSocket, productionSocket, createScopedSocket } from '../socket';
 import { getIceConfig, applyReceiverQuality } from '../webrtc';
 import { createLowLatencyFlvPlayer } from '../media/flvPlayer';
 import { devicesApi, rtmpApi } from '../api/client';
@@ -35,6 +35,16 @@ export default function ProgramOutput() {
   })();
 
   const initialPgm = normalizePgmId(routeId) || normalizePgmId(urlPgm) || normalizePgmId(storedPgm);
+  const isolatedCameraId = (() => {
+    const clean = normalizePgmId(routeId);
+    if (!clean || clean.startsWith('rtmp-')) return null;
+    return clean;
+  })();
+  const viewerToken = (searchParams.get('vt') || '').trim();
+  const targetRoom = isolatedCameraId ? `camera-${isolatedCameraId}` : RELAY_KEY;
+  const sigSockRef = useRef(signalingSocket);
+  const prodSockRef = useRef(productionSocket);
+  const [rejectedMsg, setRejectedMsg] = useState('');
   const [pgmId, setPgmId] = useState(initialPgm);
   const [devices, setDevices] = useState([]);
   const [rtmpStreams, setRtmpStreams] = useState([]);
@@ -128,15 +138,16 @@ export default function ProgramOutput() {
     iceQueuesRef.current = [];
   }, []);
 
-  // ── Ask Production for a fresh relay offer ──
+  // ── Ask Production (or isolated camera) for a fresh offer ──
   const requestRelayOffer = useCallback((force = false) => {
-    if (!signalingSocket.connected) return;
+    const sigSock = sigSockRef.current;
+    if (!sigSock?.connected) return;
     const now = Date.now();
     if (!force && now - relayLastRequestAtRef.current < 1500) return;
     relayLastRequestAtRef.current = now;
-    signalingSocket.emit('join-room', { roomId: RELAY_KEY });
-    signalingSocket.emit('request-offer', { roomId: RELAY_KEY });
-  }, []);
+    sigSock.emit('join-room', { roomId: targetRoom });
+    sigSock.emit('request-offer', { roomId: targetRoom });
+  }, [targetRoom]);
 
   const scheduleRelayRequest = useCallback((delay = 500) => {
     if (relayRequestTimerRef.current) return;
@@ -150,29 +161,28 @@ export default function ProgramOutput() {
     }, delay);
   }, [requestRelayOffer]);
 
-  // ── Accept a relay offer from Production (serialized; later offers supersede) ──
+  // ── Accept an offer from Production relay or isolated camera (serialized; later offers supersede) ──
   const processRelayOffer = useCallback(async (payload) => {
     const { fromId, sdp, streamId, deviceId } = payload || {};
     const key = streamId || deviceId || '';
-    if (key && key !== RELAY_KEY) return; // Only the Production relay feeds the output
+    const expectedKey = isolatedCameraId || RELAY_KEY;
+    if (key && key !== expectedKey) return;
     if (!fromId || !sdp) return;
     const offer = typeof sdp === 'string' ? { type: 'offer', sdp } : sdp;
     if (!offer || typeof offer.sdp !== 'string' || offer.sdp.length < 20) return;
 
     const current = relayPcRef.current;
     if (current && current.__offerSdp === offer.sdp) {
-      // Duplicate of the offer we already answered — resend our answer if it was lost
       if (current.localDescription && current.signalingState === 'stable') {
-        if (signalingSocket.connected) {
-          signalingSocket.emit('answer', {
+        if (sigSockRef.current?.connected) {
+          sigSockRef.current.emit('answer', {
             targetId: current.__fromId || fromId,
             sdp: current.localDescription,
-            streamId: RELAY_KEY,
+            streamId: expectedKey,
           });
         }
         return;
       }
-      // Same offer but the old attempt never reached stable — replace it below
     }
 
     teardownRelay();
@@ -180,7 +190,7 @@ export default function ProgramOutput() {
 
     let pc = null;
     try {
-      const iceConfig = await getIceConfig();
+      const iceConfig = await getIceConfig(viewerToken ? { token: viewerToken } : undefined);
       if (!mountedRef.current) return;
       pc = new RTCPeerConnection(iceConfig);
       pc.__offerSdp = offer.sdp;
@@ -224,11 +234,11 @@ export default function ProgramOutput() {
 
       pc.onicecandidate = (e) => {
         if (relayPcRef.current !== pc) return;
-        if (e.candidate && signalingSocket.connected) {
-          signalingSocket.emit('ice-candidate', {
+        if (e.candidate && sigSockRef.current?.connected) {
+          sigSockRef.current.emit('ice-candidate', {
             targetId: relayFromIdRef.current || fromId,
             candidate: e.candidate,
-            streamId: RELAY_KEY,
+            streamId: isolatedCameraId || RELAY_KEY,
           });
         }
       };
@@ -298,18 +308,18 @@ export default function ProgramOutput() {
       await pc.setLocalDescription(answer);
       if (relayPcRef.current !== pc) return;
 
-      if (!signalingSocket.connected) {
-        // Signaling dropped mid-handshake — start clean once it reconnects
+      if (!sigSockRef.current?.connected) {
         teardownRelay(pc);
         return;
       }
       pc.__answeredAt = Date.now();
-      signalingSocket.emit('answer', {
+      setRejectedMsg('');
+      sigSockRef.current.emit('answer', {
         targetId: fromId,
         sdp: pc.localDescription,
-        streamId: RELAY_KEY,
+        streamId: isolatedCameraId || RELAY_KEY,
       });
-      console.log('[PGM] Relay answer sent to Production:', fromId);
+      console.log('[PGM] Answer sent to:', fromId, 'for', isolatedCameraId || RELAY_KEY);
 
       // If ICE never comes up after the answer, ask Production for a fresh session
       setTimeout(() => {
@@ -324,7 +334,7 @@ export default function ProgramOutput() {
       if (pc) teardownRelay(pc);
       scheduleRelayRequest(800);
     }
-  }, [attachRelayStream, requestRelayOffer, scheduleRelayRequest, teardownRelay]);
+  }, [attachRelayStream, requestRelayOffer, scheduleRelayRequest, teardownRelay, isolatedCameraId, viewerToken]);
 
   const handleOffer = useCallback((payload) => {
     const run = offerChainRef.current.catch(() => {}).then(() => processRelayOffer(payload));
@@ -402,11 +412,18 @@ export default function ProgramOutput() {
       try { localStorage.setItem('ag_token', urlToken); } catch (_) {}
     }
 
-    // Signaling Socket (pgm-master relay only)
-    signalingSocket.connect();
+    // Use isolated scoped sockets when a short-lived OBS/vMix viewer token (?vt=...) is provided
+    // so we never overwrite studio operator credentials in localStorage.
+    const ownsScopedSockets = Boolean(viewerToken);
+    const sigSock = ownsScopedSockets ? createScopedSocket('/signaling', viewerToken) : signalingSocket;
+    const prodSock = ownsScopedSockets ? createScopedSocket('/production', viewerToken) : productionSocket;
+    sigSockRef.current = sigSock;
+    prodSockRef.current = prodSock;
+
+    sigSock.connect();
 
     const onSigConnect = () => {
-      console.log('[PGM] Signaling connected:', signalingSocket.id);
+      console.log('[PGM] Signaling connected:', sigSock.id, 'room:', targetRoom);
       requestRelayOffer(true);
     };
     const onSigDisconnect = (reason) => console.warn('[PGM] Signaling disconnected:', reason);
@@ -414,7 +431,8 @@ export default function ProgramOutput() {
     const onSigIce = async ({ candidate, streamId, deviceId } = {}) => {
       if (!candidate) return;
       const key = streamId || deviceId || '';
-      if (key && key !== RELAY_KEY) return;
+      const expectedKey = isolatedCameraId || RELAY_KEY;
+      if (key && key !== expectedKey) return;
       const pc = relayPcRef.current;
       if (pc && pc.remoteDescription) {
         try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (_) {}
@@ -423,46 +441,59 @@ export default function ProgramOutput() {
       }
     };
     const onPeerJoined = ({ peerId, roomId } = {}) => {
+      if (isolatedCameraId) {
+        if (roomId && roomId !== targetRoom) return;
+        const pc = relayPcRef.current;
+        if (!pc || pc.connectionState !== 'connected') requestRelayOffer(true);
+        return;
+      }
       if (roomId && roomId !== RELAY_KEY && roomId !== 'pgm-producers') return;
       const pc = relayPcRef.current;
       const currentFrom = pc?.__fromId || relayFromIdRef.current;
       const isNewProducer = Boolean(peerId && currentFrom && peerId !== currentFrom);
-      // A restarted/reloaded Production joins with a new socket id — replace the
-      // old relay immediately instead of waiting for ICE to time out. A live
-      // relay to the same Production stays untouched.
       if (!pc || pc.connectionState !== 'connected' || isNewProducer) {
         if (isNewProducer && pc) teardownRelay(pc);
         requestRelayOffer(true);
       }
     };
-
-    signalingSocket.on('connect', onSigConnect);
-    signalingSocket.on('disconnect', onSigDisconnect);
-    signalingSocket.on('offer', onOffer);
-    signalingSocket.on('ice-candidate', onSigIce);
-    signalingSocket.on('peer-joined', onPeerJoined);
-    if (signalingSocket.connected) onSigConnect();
-
-    // Production Socket
-    productionSocket.connect();
-    const onProdConnect = () => {
-      productionSocket.emit('get-tally');
+    const onPeerRejected = ({ reason } = {}) => {
+      setRejectedMsg(reason || 'Stream viewer limit reached.');
     };
-    productionSocket.on('connect', onProdConnect);
-    if (productionSocket.connected) productionSocket.emit('get-tally');
+    const onSigError = ({ message } = {}) => {
+      setRejectedMsg(message || 'Signaling authentication error.');
+    };
+
+    sigSock.on('connect', onSigConnect);
+    sigSock.on('disconnect', onSigDisconnect);
+    sigSock.on('offer', onOffer);
+    sigSock.on('ice-candidate', onSigIce);
+    sigSock.on('peer-joined', onPeerJoined);
+    sigSock.on('peer-rejected', onPeerRejected);
+    sigSock.on('signaling:error', onSigError);
+    if (sigSock.connected) onSigConnect();
+
+    // Production Socket (only needed for PGM overlays, media & tally; ISO camera feeds stay pure)
+    if (!isolatedCameraId) {
+      prodSock.connect();
+    }
+    const onProdConnect = () => {
+      prodSock.emit('get-tally');
+    };
+    prodSock.on('connect', onProdConnect);
+    if (!isolatedCameraId && prodSock.connected) prodSock.emit('get-tally');
 
     // Tally & Switcher Action Handlers
     const onTallyUpdate = ({ pgmId: incomingPgm } = {}) => {
       const next = normalizePgmId(incomingPgm);
       if (next) handlePgmSwitch(next);
     };
-    productionSocket.on('tally-update', onTallyUpdate);
+    prodSock.on('tally-update', onTallyUpdate);
 
     const onDeviceTally = ({ deviceId, state } = {}) => {
       const next = normalizePgmId(deviceId);
       if (state === 'program' && next) handlePgmSwitch(next);
     };
-    productionSocket.on('device:tally', onDeviceTally);
+    prodSock.on('device:tally', onDeviceTally);
 
     const onSwitcherAction = (data) => {
       if (data?.action === 'setProgram' && data?.pgmInput) {
@@ -475,18 +506,18 @@ export default function ProgramOutput() {
         setFadeToBlack(prev => !prev);
       }
     };
-    productionSocket.on('switcher:action', onSwitcherAction);
+    prodSock.on('switcher:action', onSwitcherAction);
 
     const onSwitcherFtb = (data) => {
       setFadeToBlack(Boolean(data?.fadeToBlack));
     };
-    productionSocket.on('switcher:ftb', onSwitcherFtb);
+    prodSock.on('switcher:ftb', onSwitcherFtb);
 
     const onAtemTally = (data) => {
       if (data?.pgmInput) handlePgmSwitch(data.pgmInput);
       if (data?.fadeToBlack !== undefined) setFadeToBlack(data.fadeToBlack);
     };
-    productionSocket.on('atem:tally', onAtemTally);
+    prodSock.on('atem:tally', onAtemTally);
 
     // Graphics Engine Socket Listeners
     const onGraphicShow = (graphic) => {
@@ -504,11 +535,11 @@ export default function ProgramOutput() {
     const onGraphicHideAll = () => setLiveGraphics({});
     const onGraphicLogo = (logo) => setLogoBug(logo);
 
-    productionSocket.on('graphic:show', onGraphicShow);
-    productionSocket.on('graphic:hide', onGraphicHide);
-    productionSocket.on('graphic:hide-all', onGraphicHideAll);
-    productionSocket.on('graphic:logo', onGraphicLogo);
-    productionSocket.on('overlay-update', setLegacyOverlay);
+    prodSock.on('graphic:show', onGraphicShow);
+    prodSock.on('graphic:hide', onGraphicHide);
+    prodSock.on('graphic:hide-all', onGraphicHideAll);
+    prodSock.on('graphic:logo', onGraphicLogo);
+    prodSock.on('overlay-update', setLegacyOverlay);
 
     // Media Playout Handlers with CUT and FADE transitions
     const handleMediaPlay = (file) => {
@@ -558,8 +589,8 @@ export default function ProgramOutput() {
       }
     };
 
-    productionSocket.on('media:play', handleMediaPlay);
-    productionSocket.on('media:stop', handleMediaStop);
+    prodSock.on('media:play', handleMediaPlay);
+    prodSock.on('media:stop', handleMediaStop);
 
     // BroadcastChannel cross-window sync
     let pgmBc, gfxBc, mediaBc;
@@ -597,57 +628,61 @@ export default function ProgramOutput() {
     };
     window.addEventListener('storage', onStorage);
 
-    loadSources();
-    const pollId = setInterval(loadSources, 15000);
+    if (!isolatedCameraId) loadSources();
+    const pollId = isolatedCameraId ? null : setInterval(loadSources, 15000);
 
-    // Initial state synchronization for graphics & media playout
-    fetch('/api/graphics/live').then(r => r.json()).then(d => {
-      if (d?.graphics && Array.isArray(d.graphics)) {
-        const map = {};
-        d.graphics.forEach(g => { if (g?.id) map[g.id] = g; });
-        setLiveGraphics(prev => ({ ...map, ...prev }));
-      }
-    }).catch(() => {});
+    // Initial state synchronization for graphics & media playout (PGM only)
+    if (!isolatedCameraId) {
+      fetch('/api/graphics/live').then(r => r.json()).then(d => {
+        if (d?.graphics && Array.isArray(d.graphics)) {
+          const map = {};
+          d.graphics.forEach(g => { if (g?.id) map[g.id] = g; });
+          setLiveGraphics(prev => ({ ...map, ...prev }));
+        }
+      }).catch(() => {});
 
-    fetch('/api/graphics/logo').then(r => r.json()).then(d => {
-      if (d?.logo) setLogoBug(d.logo);
-    }).catch(() => {});
+      fetch('/api/graphics/logo').then(r => r.json()).then(d => {
+        if (d?.logo) setLogoBug(d.logo);
+      }).catch(() => {});
 
-    fetch('/api/media/playout/current').then(r => r.json()).then(d => {
-      if (d?.media) {
-        setLiveMedia(d.media);
-        setMediaOpacity(1);
-      }
-    }).catch(() => {});
+      fetch('/api/media/playout/current').then(r => r.json()).then(d => {
+        if (d?.media) {
+          setLiveMedia(d.media);
+          setMediaOpacity(1);
+        }
+      }).catch(() => {});
+    }
 
     return () => {
       mountedRef.current = false;
       if (mediaFadeTimeout.current) clearTimeout(mediaFadeTimeout.current);
-      clearInterval(pollId);
+      if (pollId) clearInterval(pollId);
       if (pgmBc) pgmBc.close();
       if (gfxBc) gfxBc.close();
       if (mediaBc) mediaBc.close();
       window.removeEventListener('storage', onStorage);
-      signalingSocket.off('connect', onSigConnect);
-      signalingSocket.off('disconnect', onSigDisconnect);
-      signalingSocket.off('offer', onOffer);
-      signalingSocket.off('ice-candidate', onSigIce);
-      signalingSocket.off('peer-joined', onPeerJoined);
-      signalingSocket.disconnect();
-      productionSocket.off('connect', onProdConnect);
-      productionSocket.off('tally-update', onTallyUpdate);
-      productionSocket.off('device:tally', onDeviceTally);
-      productionSocket.off('switcher:action', onSwitcherAction);
-      productionSocket.off('switcher:ftb', onSwitcherFtb);
-      productionSocket.off('atem:tally', onAtemTally);
-      productionSocket.off('graphic:show', onGraphicShow);
-      productionSocket.off('graphic:hide', onGraphicHide);
-      productionSocket.off('graphic:hide-all', onGraphicHideAll);
-      productionSocket.off('graphic:logo', onGraphicLogo);
-      productionSocket.off('overlay-update');
-      productionSocket.off('media:play', handleMediaPlay);
-      productionSocket.off('media:stop', handleMediaStop);
-      productionSocket.disconnect();
+      sigSock.off('connect', onSigConnect);
+      sigSock.off('disconnect', onSigDisconnect);
+      sigSock.off('offer', onOffer);
+      sigSock.off('ice-candidate', onSigIce);
+      sigSock.off('peer-joined', onPeerJoined);
+      sigSock.off('peer-rejected', onPeerRejected);
+      sigSock.off('signaling:error', onSigError);
+      sigSock.disconnect();
+      prodSock.off('connect', onProdConnect);
+      prodSock.off('tally-update', onTallyUpdate);
+      prodSock.off('device:tally', onDeviceTally);
+      prodSock.off('switcher:action', onSwitcherAction);
+      prodSock.off('switcher:ftb', onSwitcherFtb);
+      prodSock.off('atem:tally', onAtemTally);
+      prodSock.off('graphic:show', onGraphicShow);
+      prodSock.off('graphic:hide', onGraphicHide);
+      prodSock.off('graphic:hide-all', onGraphicHideAll);
+      prodSock.off('graphic:logo', onGraphicLogo);
+      prodSock.off('overlay-update');
+      prodSock.off('media:play', handleMediaPlay);
+      prodSock.off('media:stop', handleMediaStop);
+      prodSock.disconnect();
       if (relayRequestTimerRef.current) {
         clearTimeout(relayRequestTimerRef.current);
         relayRequestTimerRef.current = null;
@@ -658,7 +693,7 @@ export default function ProgramOutput() {
       rtmpChasers.current = {};
       Object.keys(rtmpPlayers.current).forEach(stopRtmp);
     };
-  }, [handleOffer, loadSources, handlePgmSwitch, stopRtmp, requestRelayOffer, teardownRelay]);
+  }, [handleOffer, loadSources, handlePgmSwitch, stopRtmp, requestRelayOffer, teardownRelay, isolatedCameraId, viewerToken, targetRoom]);
 
   // ── Relay health watchdog ──
   // 1. keeps the relay <video> playing (backgrounded tabs / blocked autoplay)
@@ -681,7 +716,7 @@ export default function ProgramOutput() {
         }
       }
 
-      if (!signalingSocket.connected) return;
+      if (!sigSockRef.current?.connected) return;
 
       const state = pc?.connectionState;
       const usable = pc && (state === 'connected' || state === 'connecting' || state === 'new' ||
@@ -967,6 +1002,12 @@ export default function ProgramOutput() {
       />
 
       {/* ── 6. BROADCAST GRAPHICS LAYER ── */}
+      {rejectedMsg && (
+        <div style={{ position: 'absolute', bottom: 24, left: '50%', transform: 'translateX(-50%)', background: 'rgba(15,23,42,.92)', border: '1px solid rgba(248,113,113,.5)', color: '#fecaca', padding: '10px 18px', borderRadius: 10, fontFamily: 'system-ui, sans-serif', fontSize: '.85rem', zIndex: 90 }}>
+          {rejectedMsg}
+        </div>
+      )}
+      {!isolatedCameraId && (
       <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 50 }}>
         {/* Corner Logo Bug */}
         {logoBug && logoBug.enabled && (
@@ -1026,6 +1067,7 @@ export default function ProgramOutput() {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

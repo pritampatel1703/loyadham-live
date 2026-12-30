@@ -17,11 +17,17 @@ process.on('uncaughtException', (err) => {
   console.error('[CRASH PREVENTED] Uncaught Exception:', err.message || err);
 });
 
-// CORS — allow all origins in dev, specific origins in prod
-const ALLOWED_ORIGINS = process.env.CLIENT_URL
-  ? [process.env.CLIENT_URL, 'http://localhost:5173', 'http://localhost:3000']
-  : '*';
-app.use(cors({ origin: ALLOWED_ORIGINS }));
+const { buildCorsOriginHandler } = require('./services/streamAuth');
+
+// CORS — strict allowlist (env origins + active tunnel URL + local dev hosts only)
+const corsOriginHandler = buildCorsOriginHandler();
+app.use(cors({ origin: corsOriginHandler, credentials: true }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=()');
+  next();
+});
 app.use(express.json({ limit: '10mb' }));
 
 // Serve static client build if dist exists (works in production or standalone)
@@ -34,7 +40,13 @@ app.get('/health', (_req, res) => res.json({ status: 'ok', platform: 'Pixel Perf
 app.get('/ping', (_req, res) => res.send('pong'));
 
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: ALLOWED_ORIGINS === '*' ? '*' : ALLOWED_ORIGINS, methods: ['GET', 'POST'] } });
+const io = new Server(server, {
+  cors: {
+    origin: corsOriginHandler,
+    methods: ['GET', 'POST'],
+    credentials: true,
+  },
+});
 
 const PORT = process.env.PORT || 3001;
 
@@ -112,7 +124,8 @@ const { initDatabase } = require('./db/database');
   });
 
   const { setupWebSocketChannels } = require('./websocket/channels');
-  setupWebSocketChannels(io);
+  const streamController = setupWebSocketChannels(io);
+  app.set('streamController', streamController);
 
   // Start RTMP ingest server (for DJI Pocket 3, GoPro, etc.)
   // Only starts when ENABLE_RTMP=true is set
