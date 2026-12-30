@@ -99,7 +99,7 @@ router.get('/:id/qr', authenticate, async (req, res) => {
       const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(requestHost);
       if (requestHost && !isLocalHost) {
         const forwardedProto = (req.get('x-forwarded-proto') || '').split(',')[0].trim();
-        const proto = forwardedProto || (requestHost.includes('trycloudflare.com') ? 'https' : req.protocol);
+        const proto = forwardedProto || (/(trycloudflare\.com|\.ts\.net)/i.test(requestHost) ? 'https' : req.protocol);
         baseUrl = `${proto}://${requestHost}`;
       }
 

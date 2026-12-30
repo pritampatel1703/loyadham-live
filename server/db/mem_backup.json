@@ -15,7 +15,7 @@
       "stream_bitrate": 0,
       "network_type": "4G",
       "ip_address": "",
-      "tally_state": "off",
+      "tally_state": "program",
       "tags": []
     },
     {
@@ -26,14 +26,14 @@
       "pairing_token": "1087FB05E618",
       "is_online": 0,
       "battery_percent": 100,
-      "signal_quality": -1,
+      "signal_quality": 100,
       "temperature": -1,
-      "stream_resolution": "1920x1080",
-      "stream_fps": 30,
+      "stream_resolution": "",
+      "stream_fps": 0,
       "stream_bitrate": 0,
-      "network_type": "",
+      "network_type": "4G",
       "ip_address": "",
-      "tally_state": "off",
+      "tally_state": "program",
       "tags": []
     },
     {

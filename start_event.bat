@@ -64,7 +64,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 start "" "http://localhost:5173/dashboard"
 :: 5. Launch Cloudflare Tunnel and display QR Code & Network info
-echo [*] Generating Local Network and Public 5G Cloudflare Tunnel...
+echo [*] Generating Local Network and Public HTTPS link (Tailscale Funnel / Cloudflare)...
 pushd "%ROOT%server"
 node print_info.js
 popd

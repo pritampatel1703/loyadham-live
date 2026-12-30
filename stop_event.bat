@@ -5,7 +5,12 @@ echo     LOYADHAM PIXEL PERFECT - STOPPING EVENT
 echo ===================================================
 echo.
 
-echo [1/3] Stopping Cloudflare Tunnel...
+echo [1/3] Stopping public tunnels (Tailscale Funnel / Cloudflare)...
+if exist "C:\Program Files\Tailscale\tailscale.exe" (
+    "C:\Program Files\Tailscale\tailscale.exe" funnel --https=443 off >nul 2>&1
+) else (
+    where tailscale.exe >nul 2>&1 && tailscale.exe funnel --https=443 off >nul 2>&1
+)
 taskkill /F /IM cloudflared.exe >nul 2>&1
 
 echo [2/3] Stopping Vite and Node Servers...
