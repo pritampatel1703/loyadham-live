@@ -33,7 +33,28 @@ app.use(express.json({ limit: '10mb' }));
 // Serve static client build if dist exists (works in production or standalone)
 const clientDist = path.join(__dirname, '..', 'client', 'dist');
 if (fs.existsSync(clientDist)) {
-  app.use(express.static(clientDist));
+  const compression = require('compression');
+  // gzip: the production bundle is ~2MB; compression brings it to ~470KB so
+  // phones load the dashboard in seconds through the public tunnel on any
+  // network. Live FLV video streams are excluded — they are already-encoded
+  // binary and would only burn CPU.
+  app.use(compression({
+    filter: (req, res) => (req.url && req.url.startsWith('/rtmp-flv')
+      ? false
+      : compression.filter(req, res)),
+  }));
+  app.use(express.static(clientDist, {
+    setHeaders: (res, filePath) => {
+      // Vite fingerprints /assets/* filenames, so phones may cache them
+      // forever; the HTML entry must always be revalidated because it
+      // references those hashed names.
+      if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    },
+  }));
 }
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', platform: 'Pixel Perfect', version: '2.0.0' }));
@@ -134,7 +155,10 @@ const { initDatabase } = require('./db/database');
 
   // SPA fallback — serve index.html for client-side routing (Production, Output, Camera, etc.)
   if (fs.existsSync(clientDist)) {
-    app.get('*', (_req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(clientDist, 'index.html'));
+    });
   }
 
   server.listen(PORT, () => {

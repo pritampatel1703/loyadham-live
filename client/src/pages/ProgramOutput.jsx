@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useSearchParams, useParams } from 'react-router-dom';
 import { signalingSocket, productionSocket, createScopedSocket } from '../socket';
-import { getIceConfig, applyReceiverQuality } from '../webrtc';
+import { getIceConfig, applyReceiverQuality, forceSdpBandwidth } from '../webrtc';
 import { createLowLatencyFlvPlayer } from '../media/flvPlayer';
 import { devicesApi, rtmpApi } from '../api/client';
 import BroadcastGraphicItem from '../components/BroadcastGraphicsOverlay';
@@ -305,6 +305,7 @@ export default function ProgramOutput() {
       }
 
       const answer = await pc.createAnswer();
+      answer.sdp = forceSdpBandwidth(answer.sdp, 14000, { maxOnly: true });
       await pc.setLocalDescription(answer);
       if (relayPcRef.current !== pc) return;
 

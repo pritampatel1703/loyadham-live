@@ -32,7 +32,14 @@ taskkill /F /IM node.exe >nul 2>&1
 taskkill /F /IM cloudflared.exe >nul 2>&1
 echo.
 
-:: 4. Start Loyadham backend and rebuilt Vite dashboard
+:: 4. Launch the public-link window FIRST so the HTTPS URL + QR code are
+::    minted in seconds, in parallel with the servers started below. The QR
+::    itself only appears once the dashboard behind the link is answering.
+echo [*] Preparing your public HTTPS link and QR code (instant tunnel / Tailscale / Cloudflare)...
+start "Public HTTPS Link (QR)" cmd.exe /k "cd /d "%ROOT%server" && node print_info.js"
+echo.
+
+:: 5. Start Loyadham backend and rebuilt Vite dashboard
 echo [*] Starting Loyadham backend on Port 3001...
 start "Loyadham Backend" cmd.exe /k ""%ROOT%_run_server.bat""
 
@@ -63,15 +70,11 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 start "" "http://localhost:5173/dashboard"
-:: 5. Launch Cloudflare Tunnel and display QR Code & Network info
-echo [*] Generating Local Network and Public HTTPS link (Tailscale Funnel / Cloudflare)...
-pushd "%ROOT%server"
-node print_info.js
-popd
 
 echo.
 echo ===================================================================
-echo Event server session has ended.
+echo  All set! Your QR code and public HTTPS link live in the
+echo  "Public HTTPS Link (QR)" window - keep it open during the event.
 echo ===================================================================
 pause
 exit /b
@@ -259,14 +262,34 @@ if (-not (Test-Path $ClientModules)) {
     Write-Success "Client dependencies are already installed."
 }
 
-if (-not (Test-Path (Join-Path $ClientDist "index.html"))) {
-    Write-Info "Building client dashboard production bundle..."
+# Rebuild the production bundle whenever any dashboard source is newer than
+# the built output — phones are served this bundle through the public tunnel,
+# so a stale dist would show outdated screens at the event.
+$distIndex = Join-Path $ClientDist "index.html"
+$needsBuild = -not (Test-Path $distIndex)
+if (-not $needsBuild) {
+    $distTime = (Get-Item $distIndex).LastWriteTime
+    $watchPaths = @(
+        (Join-Path $ClientDir "src"),
+        (Join-Path $ClientDir "index.html"),
+        (Join-Path $ClientDir "vite.config.js"),
+        (Join-Path $ClientDir "package.json")
+    )
+    $newestSource = $watchPaths |
+        Where-Object { Test-Path $_ } |
+        ForEach-Object { Get-ChildItem -Path $_ -Recurse -File -ErrorAction SilentlyContinue } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($newestSource -and $newestSource.LastWriteTime -gt $distTime) { $needsBuild = $true }
+}
+if ($needsBuild) {
+    Write-Info "Dashboard sources changed — rebuilding production bundle..."
     Push-Location $ClientDir
     & $npmExecPath run build
     Pop-Location
     Write-Success "Client dashboard production build ready."
 } else {
-    Write-Success "Client dashboard production build ready."
+    Write-Success "Client dashboard production build is up to date."
 }
 
 # 4. SERVER BACKEND CHECK

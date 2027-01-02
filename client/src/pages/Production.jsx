@@ -325,7 +325,7 @@ export default function Production() {
   const applyRelaySenderQuality = (pc) => {
     // Smooth high-FPS ceiling with H.264 HW acceleration and balanced adaptation
     applyVideoSenderQuality(pc, {
-      maxBitrate: 12_000_000,
+      maxBitrate: 14_000_000,
       degradationPreference: 'balanced',
       contentHint: 'motion',
     });
@@ -564,6 +564,7 @@ export default function Production() {
       }
 
       const answer = await pc.createAnswer();
+      answer.sdp = forceSdpBandwidth(answer.sdp, 14000, { maxOnly: true });
       await pc.setLocalDescription(answer);
       if (peerConns.current[streamId] !== pc) return;
 
@@ -780,7 +781,7 @@ export default function Production() {
       };
 
       const offer = await pc.createOffer();
-      offer.sdp = forceSdpBandwidth(offer.sdp, 12000);
+      offer.sdp = forceSdpBandwidth(offer.sdp, 14000, { minKbps: 2000, startKbps: 6000, maxKbps: 14000 });
       await pc.setLocalDescription(offer);
       if (pgmRelayPeers.current.get(peerId) !== pc) {
         clearOwnMeta();
@@ -1556,10 +1557,9 @@ export default function Production() {
           </header>
           <div className="prd-mon-view">
             {devices.map((d) => {
-              if (!d.is_online) return null;
+              if (!d.is_online || pvwRtmpStream || pvw !== d.id) return null;
               const track = getLiveVideoTrack(d.id);
               if (!track) return null;
-              const isActivePvw = !pvwRtmpStream && pvw === d.id;
               return (
                 <CameraVideo
                   key={`pvw-layer-${d.id}`}
@@ -1573,7 +1573,7 @@ export default function Production() {
                     background: '#000',
                     transform: 'translateZ(0)',
                     pointerEvents: 'none',
-                    zIndex: isActivePvw ? 2 : 1,
+                    zIndex: 2,
                     opacity: 1,
                   }}
                 />
@@ -1686,12 +1686,13 @@ export default function Production() {
             <style dangerouslySetInnerHTML={{ __html: `video::-webkit-media-controls { display: none !important; }` }} />
             {devices.map((d) => {
               if (!d.is_online) return null;
-              const track = getLiveVideoTrack(d.id);
-              if (!track) return null;
               const isIncoming = fadeTransition && fadeTransition.toId === d.id;
               const isOutgoing = fadeTransition && fadeTransition.fromId === d.id;
               const isActivePgm = !pgmRtmpStream && pgm === d.id;
-              const zIndex = isIncoming ? 3 : (isOutgoing || isActivePgm) ? 2 : 1;
+              if (!isActivePgm && !isIncoming && !isOutgoing) return null;
+              const track = getLiveVideoTrack(d.id);
+              if (!track) return null;
+              const zIndex = isIncoming ? 3 : 2;
               const opacity = isIncoming ? (fadeTransition.active ? 1 : 0) : 1;
               const transition = isIncoming && fadeTransition.active
                 ? `opacity ${fadeTransition.durationMs}ms ease`

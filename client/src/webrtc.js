@@ -14,7 +14,8 @@ const FALLBACK_ICE = {
   iceCandidatePoolSize: 10,
 };
 
-// Streaming quality profiles (mobile-first, prioritizing stability over max pixels)
+// Streaming quality profiles (broadcast-grade ceilings for smooth HD & 60fps;
+// GCC congestion control adapts dynamically within these bounds without choking startup).
 export const STREAM_PROFILES = {
   '360p': {
     id: '360p',
@@ -22,11 +23,12 @@ export const STREAM_PROFILES = {
     desc: 'Weak 4G / data saver',
     width: 640,
     height: 360,
-    startBitrate: 600_000,
-    minBitrate: 220_000,
-    maxBitrate: 950_000,
+    startBitrate: 800_000,
+    minBitrate: 250_000,
+    maxBitrate: 1_500_000,
+    maxBitrate60: 2_000_000,
     maxFps: 30,
-    sdpKbps: 1000,
+    sdpKbps: 1500,
   },
   '480p': {
     id: '480p',
@@ -34,11 +36,12 @@ export const STREAM_PROFILES = {
     desc: 'Balanced 4G mobile',
     width: 854,
     height: 480,
-    startBitrate: 1_200_000,
-    minBitrate: 400_000,
-    maxBitrate: 2_000_000,
+    startBitrate: 1_500_000,
+    minBitrate: 500_000,
+    maxBitrate: 3_000_000,
+    maxBitrate60: 4_000_000,
     maxFps: 30,
-    sdpKbps: 2200,
+    sdpKbps: 3000,
   },
   '720p': {
     id: '720p',
@@ -46,23 +49,25 @@ export const STREAM_PROFILES = {
     desc: 'Recommended for 4G / 5G',
     width: 1280,
     height: 720,
-    startBitrate: 2_500_000,
-    minBitrate: 700_000,
-    maxBitrate: 4_000_000,
+    startBitrate: 3_500_000,
+    minBitrate: 1_000_000,
+    maxBitrate: 6_000_000,
+    maxBitrate60: 8_500_000,
     maxFps: 30,
-    sdpKbps: 4200,
+    sdpKbps: 6000,
   },
   '1080p': {
     id: '1080p',
     label: '1080p · Full HD',
-    desc: 'Optional · strong 5G / Wi-Fi',
+    desc: 'Strong 5G / Wi-Fi',
     width: 1920,
     height: 1080,
-    startBitrate: 4_000_000,
-    minBitrate: 1_100_000,
-    maxBitrate: 6_500_000,
+    startBitrate: 6_000_000,
+    minBitrate: 2_000_000,
+    maxBitrate: 10_000_000,
+    maxBitrate60: 14_000_000,
     maxFps: 30,
-    sdpKbps: 7000,
+    sdpKbps: 10000,
   },
   '2160p': {
     id: '2160p',
@@ -70,11 +75,12 @@ export const STREAM_PROFILES = {
     desc: 'Capture card / Wi-Fi only',
     width: 3840,
     height: 2160,
-    startBitrate: 10_000_000,
-    minBitrate: 3_000_000,
-    maxBitrate: 16_000_000,
+    startBitrate: 12_000_000,
+    minBitrate: 4_000_000,
+    maxBitrate: 24_000_000,
+    maxBitrate60: 32_000_000,
     maxFps: 30,
-    sdpKbps: 16500,
+    sdpKbps: 24000,
   },
 };
 
@@ -195,15 +201,30 @@ export function getProfile(resolution = '720p') {
   return STREAM_PROFILES[resolution] || STREAM_PROFILES['720p'];
 }
 
-export function getTargetBitrateBps(resolution = '720p', fps = 30) {
+export function getProfileBitrates(resolution = '720p', fps = 30) {
   const profile = getProfile(resolution);
   const highFps = Number(fps) >= 45;
-  return highFps ? Math.round(profile.maxBitrate * 1.35) : profile.maxBitrate;
+  const maxBitrate = highFps ? (profile.maxBitrate60 || Math.round(profile.maxBitrate * 1.4)) : profile.maxBitrate;
+  const startBitrate = highFps ? Math.round(profile.startBitrate * 1.35) : profile.startBitrate;
+  const minBitrate = profile.minBitrate;
+  return {
+    minBitrate,
+    startBitrate: Math.min(maxBitrate, startBitrate),
+    maxBitrate,
+    minKbps: Math.round(minBitrate / 1000),
+    startKbps: Math.round(Math.min(maxBitrate, startBitrate) / 1000),
+    maxKbps: Math.round(maxBitrate / 1000),
+  };
+}
+
+export function getTargetBitrateBps(resolution = '720p', fps = 30) {
+  return getProfileBitrates(resolution, fps).maxBitrate;
 }
 
 /**
- * Prefer hardware-accelerated H.264 on video transceivers while keeping
- * VP8/VP9/AV1 fallbacks so negotiation works across Android Chrome and iOS Safari.
+ * Prefer hardware-accelerated H.264 High/Main profiles ahead of Baseline while keeping
+ * VP9/VP8/AV1 fallbacks so negotiation works across Android Chrome and iOS Safari.
+ * High/Main profile delivers ~30-50% sharper video than Baseline at the same bitrate.
  */
 export function preferVideoCodec(pc, mode = 'sender') {
   if (!pc || typeof pc.getTransceivers !== 'function') return;
@@ -221,17 +242,18 @@ export function preferVideoCodec(pc, mode = 'sender') {
       const fmtp = String(c.sdpFmtpLine || '').toLowerCase();
       if (mime === 'video/h264') {
         if (fmtp.includes('packetization-mode=1')) {
-          if (fmtp.includes('profile-level-id=42e0') || fmtp.includes('profile-level-id=4200')) return 0;
-          if (fmtp.includes('profile-level-id=6400') || fmtp.includes('profile-level-id=4d00')) return 1;
-          return 2;
+          if (fmtp.includes('profile-level-id=6400')) return 0; // High Profile
+          if (fmtp.includes('profile-level-id=4d00')) return 1; // Main Profile
+          if (fmtp.includes('profile-level-id=42e0') || fmtp.includes('profile-level-id=4200')) return 2; // Baseline
+          return 3;
         }
-        return 3;
+        return 4;
       }
-      if (mime === 'video/vp8') return 4;
       if (mime === 'video/vp9') return 5;
-      if (mime === 'video/av1') return 6;
-      if (mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec') return 7;
-      return 8;
+      if (mime === 'video/vp8') return 6;
+      if (mime === 'video/av1') return 7;
+      if (mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec') return 8;
+      return 9;
     };
 
     const sorted = [...codecs].sort((a, b) => score(a) - score(b));
@@ -245,22 +267,76 @@ export function preferVideoCodec(pc, mode = 'sender') {
 }
 
 /**
- * Strip existing AS/TIAS bandwidth limits and embed a realistic bandwidth hint
- * inside every video media section. Handles both CRLF and LF SDP.
+ * Strip existing AS/TIAS limits and embed broadcast-grade b=AS/b=TIAS + x-google-*-bitrate
+ * hints inside the video section so WebRTC starts crisp instead of ramping from ~150-300 kbps.
+ * Handles both CRLF and LF SDP and never corrupts RTX/RED/ULPFEC fmtp lines.
  */
-export function forceSdpBandwidth(sdp, kbps = 4200) {
+export function forceSdpBandwidth(sdp, kbps = 6000, opts = {}) {
   if (typeof sdp !== 'string' || !sdp) return sdp;
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp
-    .split(eol)
-    .filter((line) => !/^b=(AS|TIAS):/i.test(line.trim()));
-  const out = [];
-  for (const line of lines) {
-    out.push(line);
-    if (line.startsWith('m=video')) {
-      out.push(`b=AS:${Math.max(250, Math.round(kbps))}`);
+  const maxKbps = Math.max(250, Math.round(opts.maxKbps || kbps));
+  const startKbps = Math.max(250, Math.min(maxKbps, Math.round(opts.startKbps || Math.round(maxKbps * 0.6))));
+  const minKbps = Math.max(150, Math.min(startKbps, Math.round(opts.minKbps || Math.round(maxKbps * 0.2))));
+
+  const rawLines = sdp.split(eol);
+  const videoMediaCodecs = new Set();
+  let inVideo = false;
+  for (const line of rawLines) {
+    if (line.startsWith('m=')) {
+      inVideo = line.startsWith('m=video');
+      continue;
+    }
+    if (!inVideo) continue;
+    const m = /^a=rtpmap:(\d+)\s+([^/\s]+)/i.exec(line.trim());
+    if (m) {
+      const codec = m[2].toLowerCase();
+      if (codec === 'h264' || codec === 'vp8' || codec === 'vp9' || codec === 'av1') {
+        videoMediaCodecs.add(m[1]);
+      }
     }
   }
+
+  const out = [];
+  inVideo = false;
+  let pendingBw = false;
+  const flushBw = () => {
+    if (!pendingBw) return;
+    out.push(`b=AS:${maxKbps}`);
+    out.push(`b=TIAS:${maxKbps * 1000}`);
+    pendingBw = false;
+  };
+
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (line.startsWith('m=')) {
+      flushBw();
+      inVideo = line.startsWith('m=video');
+      out.push(line);
+      if (inVideo) pendingBw = true;
+      continue;
+    }
+    if (inVideo && /^b=(AS|TIAS):/i.test(trimmed)) continue;
+    if (inVideo && pendingBw && (line.startsWith('a=') || line.startsWith('k='))) {
+      // RFC 4566: b= follows m=/i=/c= and precedes a=
+      flushBw();
+    }
+    if (!opts.maxOnly && inVideo && trimmed.startsWith('a=fmtp:')) {
+      const m = /^a=fmtp:(\d+)\s*(.*)$/i.exec(trimmed);
+      if (m && videoMediaCodecs.has(m[1])) {
+        const cleaned = m[2]
+          .split(';')
+          .map((p) => p.trim())
+          .filter((p) => p && !/^x-google-(start|min|max)-bitrate=/i.test(p));
+        cleaned.push(`x-google-min-bitrate=${minKbps}`);
+        cleaned.push(`x-google-start-bitrate=${startKbps}`);
+        cleaned.push(`x-google-max-bitrate=${maxKbps}`);
+        out.push(`a=fmtp:${m[1]} ${cleaned.join(';')}`);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  flushBw();
   return out.join(eol);
 }
 
@@ -317,7 +393,7 @@ export function applyVideoSenderQuality(target, options = {}) {
 /**
  * Configure the receiver jitter buffer for smooth playback at low latency.
  */
-export function applyReceiverQuality(pc, targetMs = 80) {
+export function applyReceiverQuality(pc, targetMs = 120) {
   if (!pc || typeof pc.getReceivers !== 'function') return;
   try {
     const targetSec = targetMs / 1000;
@@ -447,56 +523,72 @@ export async function collectPeerStats(pc, prevState = null) {
 }
 
 /**
- * Adaptive bitrate controller for mobile 4G/5G networks.
- * Steps down promptly on packet loss / high RTT / BWE drop, and ramps back up slowly.
+ * Adaptive bitrate safety net for mobile 4G/5G networks.
+ *
+ * CRITICAL: Never clamp enc.maxBitrate below selectedPair.availableOutgoingBitrate!
+ * Doing so starves WebRTC's built-in Google Congestion Control (GCC) at startup
+ * (~300 kbps probe) and locks video at 50-200 kbps / 1 fps even on a 1 ms LAN.
+ * GCC already handles dynamic bandwidth probing; this controller only intervenes
+ * during sustained real packet loss or severe RTT spikes.
  */
 export function computeAdaptiveBitrate(profile, current, stats, state) {
-  const s = state || { badStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: profile.maxFps };
-  const targetBps = current || profile.startBitrate;
+  const targetMax = profile.maxBitrate || 6_000_000;
+  const floorMin = profile.minBitrate || 500_000;
+  const fullFps = profile.maxFps || 30;
+  const s = state || { badStreak: 0, severeStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: fullFps };
+  const targetBps = current || targetMax;
   let nextBps = targetBps;
   let scaleDown = s.scaleDown || 1.0;
-  let fpsCap = s.fpsCap || profile.maxFps;
+  let fpsCap = s.fpsCap || fullFps;
   let action = 'hold';
 
-  const loss = stats.packetLossPct || 0;
-  const rtt = stats.rttMs || 0;
-  const avail = stats.availableOutgoingBitrate || 0;
+  const loss = Number(stats?.packetLossPct || 0);
+  const rtt = Number(stats?.rttMs || 0);
+  const hasRealLoss = loss >= 6;
+  const hasSevereLoss = loss >= 10;
+  const hasRealRtt = rtt >= 450;
+  const hasSevereRtt = rtt >= 650;
+  const healthy = loss < 2 && (rtt === 0 || rtt < 280);
 
-  const severe = loss >= 8 || rtt >= 550 || (avail > 0 && avail < targetBps * 0.65);
-  const moderate = loss >= 4 || rtt >= 360 || (avail > 0 && avail < targetBps * 0.85);
-  const healthy = loss < 1.5 && (rtt === 0 || rtt < 220) && (avail === 0 || avail > targetBps * 1.15);
-
-  if (severe || moderate) {
+  if (hasRealLoss || hasRealRtt) {
     s.badStreak = (s.badStreak || 0) + 1;
+    s.severeStreak = (hasSevereLoss || hasSevereRtt) ? (s.severeStreak || 0) + 1 : 0;
     s.goodStreak = 0;
-    const factor = severe ? 0.68 : 0.82;
-    nextBps = Math.max(profile.minBitrate, Math.round(targetBps * factor));
-    if (avail > 0 && avail < nextBps) {
-      nextBps = Math.max(profile.minBitrate, Math.round(avail * 0.85));
+
+    // Wait for sustained congestion (3 ticks = ~6s) before cutting bitrate ceiling
+    if (s.badStreak >= 3) {
+      s.badStreak = 0;
+      const factor = (hasSevereLoss || hasSevereRtt) ? 0.75 : 0.85;
+      nextBps = Math.max(floorMin, Math.round(targetBps * factor));
+      action = 'down';
     }
-    action = 'down';
-    if (nextBps <= profile.minBitrate * 1.1 && s.badStreak >= 3) {
-      scaleDown = Math.min(2.0, scaleDown < 1.5 ? 1.5 : 2.0);
-      fpsCap = Math.min(fpsCap, 20);
+    // Only downscale resolution / cap FPS on sustained severe loss/RTT (4 ticks = ~8s)
+    if (s.severeStreak >= 4 && nextBps <= floorMin * 1.15) {
+      s.severeStreak = 0;
+      scaleDown = Math.min(1.5, scaleDown < 1.5 ? 1.5 : scaleDown);
+      fpsCap = Math.max(24, Math.min(fpsCap, 24));
+      action = 'down';
     }
   } else if (healthy) {
-    s.goodStreak = (s.goodStreak || 0) + 1;
     s.badStreak = 0;
-    if (s.goodStreak >= 3) {
+    s.severeStreak = 0;
+    s.goodStreak = (s.goodStreak || 0) + 1;
+    if (s.goodStreak >= 2) {
       s.goodStreak = 0;
       if (scaleDown > 1.0) {
-        scaleDown = scaleDown > 1.5 ? 1.5 : 1.0;
+        scaleDown = 1.0;
         action = 'up';
-      } else if (fpsCap < profile.maxFps) {
-        fpsCap = profile.maxFps;
+      } else if (fpsCap < fullFps) {
+        fpsCap = fullFps;
         action = 'up';
-      } else if (targetBps < profile.maxBitrate) {
-        nextBps = Math.min(profile.maxBitrate, Math.round(targetBps * 1.15));
+      } else if (targetBps < targetMax) {
+        nextBps = Math.min(targetMax, Math.round(targetBps * 1.25));
         action = 'up';
       }
     }
   } else {
     s.badStreak = Math.max(0, (s.badStreak || 0) - 1);
+    s.severeStreak = Math.max(0, (s.severeStreak || 0) - 1);
   }
 
   s.scaleDown = scaleDown;
@@ -506,7 +598,7 @@ export function computeAdaptiveBitrate(profile, current, stats, state) {
     scaleResolutionDownBy: scaleDown,
     maxFramerate: fpsCap,
     action,
-    changed: nextBps !== targetBps || scaleDown !== (state?.scaleDown || 1.0) || fpsCap !== (state?.fpsCap || profile.maxFps),
+    changed: nextBps !== targetBps || scaleDown !== (state?.scaleDown || 1.0) || fpsCap !== (state?.fpsCap || fullFps),
     nextState: s,
   };
 }

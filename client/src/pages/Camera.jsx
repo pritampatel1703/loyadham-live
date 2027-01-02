@@ -4,6 +4,7 @@ import { io } from 'socket.io-client';
 import {
   STREAM_PROFILES,
   getProfile,
+  getProfileBitrates,
   getIceConfig,
   getLastTurnInfo,
   getTargetBitrateBps,
@@ -76,21 +77,23 @@ function findSenderByKind(pc, kind) {
  */
 function applyVideoEncoderParams(sender, opts = {}) {
   if (!sender) return;
-  const profile = getProfile(opts.resolution);
+  const br = getProfileBitrates(opts.resolution, opts.fps);
   applyVideoSenderQuality(sender, {
-    maxBitrate: opts.maxBitrate || profile.startBitrate || getTargetBitrateBps(opts.resolution, opts.fps),
+    maxBitrate: opts.maxBitrate || br.maxBitrate,
     maxFramerate: opts.fps && opts.fps >= 15 && opts.fps <= 120 ? opts.fps : null,
     scaleResolutionDownBy: opts.scaleResolutionDownBy || 1.0,
-    degradationPreference: 'balanced',
+    degradationPreference: opts.degradationPreference || 'balanced',
     contentHint: 'motion',
   });
 }
 
 function forceTargetBitrateSDP(sdp, resolution, fps) {
-  const profile = getProfile(resolution);
-  const highFps = Number(fps) >= 45;
-  const kbps = highFps ? Math.round(profile.sdpKbps * 1.3) : profile.sdpKbps;
-  return forceSdpBandwidth(sdp, kbps);
+  const br = getProfileBitrates(resolution, fps);
+  return forceSdpBandwidth(sdp, br.maxKbps, {
+    minKbps: br.minKbps,
+    startKbps: br.startKbps,
+    maxKbps: br.maxKbps,
+  });
 }
 
 export default function Camera() {
@@ -553,7 +556,7 @@ export default function Camera() {
         try { await rawTrack.applyConstraints({ advanced: [{ zoom: s.zoom }] }); } catch (_) {}
       }
 
-      const maxBitrate = getProfile(s.resolution).startBitrate;
+      const maxBitrate = getProfileBitrates(s.resolution, fps).maxBitrate;
       let finalStream = rawStream;
 
       // Canvas pipeline only when software processing is actually active.
@@ -855,10 +858,9 @@ export default function Camera() {
     pc.__useRelayOnly = relayPolicy === 'relay';
     peersRef.current.set(peerId, pc);
 
-    const profile = getProfile(settingsRef.current.resolution);
-    const startBitrate = profile.startBitrate;
-    abrBitrateRef.current.set(peerId, startBitrate);
-    abrStateRef.current.set(peerId, { badStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: settingsRef.current.frameRate || 30 });
+    const br = getProfileBitrates(settingsRef.current.resolution, settingsRef.current.frameRate);
+    abrBitrateRef.current.set(peerId, br.maxBitrate);
+    abrStateRef.current.set(peerId, { badStreak: 0, severeStreak: 0, goodStreak: 0, scaleDown: 1.0, fpsCap: settingsRef.current.frameRate || 30 });
 
     const activeVideo = streamRef.current?.getVideoTracks().find((t) => t.readyState === 'live') || null;
     const activeAudio = streamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
@@ -870,7 +872,7 @@ export default function Camera() {
       applyVideoEncoderParams(sender, {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: startBitrate,
+        maxBitrate: br.maxBitrate,
       });
     } else {
       closePeer(pc);
@@ -926,7 +928,7 @@ export default function Camera() {
       if (state === 'connected') {
         if (pc.__disconnectTimer) { clearTimeout(pc.__disconnectTimer); pc.__disconnectTimer = null; }
         relayFallbackUsedRef.current.delete(peerId);
-        const curBps = abrBitrateRef.current.get(peerId) || startBitrate;
+        const curBps = abrBitrateRef.current.get(peerId) || br.maxBitrate;
         applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
           resolution: settingsRef.current.resolution,
           fps: settingsRef.current.frameRate,
@@ -1027,7 +1029,7 @@ export default function Camera() {
       applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: abrBitrateRef.current.get(peerId) || getProfile(settingsRef.current.resolution).startBitrate,
+        maxBitrate: abrBitrateRef.current.get(peerId) || getProfileBitrates(settingsRef.current.resolution, settingsRef.current.frameRate).maxBitrate,
       });
       updateViewerState();
     } catch (err) {
@@ -1058,7 +1060,7 @@ export default function Camera() {
       applyVideoEncoderParams(findSenderByKind(pc, 'video'), {
         resolution: settingsRef.current.resolution,
         fps: settingsRef.current.frameRate,
-        maxBitrate: abrBitrateRef.current.get(fromId) || getProfile(settingsRef.current.resolution).startBitrate,
+        maxBitrate: abrBitrateRef.current.get(fromId) || getProfileBitrates(settingsRef.current.resolution, settingsRef.current.frameRate).maxBitrate,
       });
       applyReceiverQuality(pc);
     } catch (err) {
@@ -1696,7 +1698,13 @@ export default function Camera() {
         return;
       }
 
-      const profile = getProfile(settingsRef.current.resolution);
+      const br = getProfileBitrates(settingsRef.current.resolution, settingsRef.current.frameRate);
+      const profile = {
+        ...getProfile(settingsRef.current.resolution),
+        maxBitrate: br.maxBitrate,
+        minBitrate: br.minBitrate,
+        maxFps: settingsRef.current.frameRate || 30,
+      };
       let totalBitrateKbps = 0;
       let totalBytesSent = 0;
       let bestFps = 0;
@@ -1708,7 +1716,7 @@ export default function Camera() {
       let transportKey = '';
       let outW = 0;
       let outH = 0;
-      let targetKbps = Math.round(profile.startBitrate / 1000);
+      let targetKbps = br.maxKbps;
 
       for (const [peerId, pc] of peers) {
         if (!pc || pc.connectionState === 'closed') continue;
@@ -1731,10 +1739,10 @@ export default function Camera() {
           }
           if (st.frameWidth > 0) { outW = st.frameWidth; outH = st.frameHeight; }
 
-          const curBps = abrBitrateRef.current.get(peerId) || profile.startBitrate;
+          const curBps = abrBitrateRef.current.get(peerId) || br.maxBitrate;
           if (adaptiveBitrateRef.current && pc.connectionState === 'connected') {
             const decision = computeAdaptiveBitrate(
-              { ...profile, maxFps: settingsRef.current.frameRate || 30 },
+              profile,
               curBps,
               st,
               abrStateRef.current.get(peerId)
